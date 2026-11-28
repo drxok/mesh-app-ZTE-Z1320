@@ -250,6 +250,14 @@ final class Ui {
         return t;
     }
 
+    /** Chip pequeno de canal: "2.4 GHz · 9". */
+    static TextView smallChip(Context c, String s, int bgColor, int fg) {
+        TextView t = oneLine(text(c, s, 12, fg, 650));
+        t.setBackground(round(c, bgColor, 999));
+        t.setPadding(dp(c, 10), dp(c, 5), dp(c, 10), dp(c, 5));
+        return t;
+    }
+
     static TextView outlineChip(Context c, String s, int stroke, int fg) {
         TextView t = oneLine(text(c, s, 13, fg, 500));
         t.setBackground(outlined(c, stroke, 999, false));
@@ -283,6 +291,11 @@ final class Ui {
     /** Linha de lista: avatar com letra, título, subtítulo e elemento à direita. */
     static LinearLayout listRow(Context c, String letter, boolean squareAvatar, int avBg, int avFg,
                                 String title, String subtitle, View trailing) {
+        return listRow(c, letter, squareAvatar, avBg, avFg, title, subtitle, trailing, null);
+    }
+
+    static LinearLayout listRow(Context c, String letter, boolean squareAvatar, int avBg, int avFg,
+                                String title, String subtitle, View trailing, View below) {
         LinearLayout row = hbox(c);
         row.setPadding(dp(c, 16), dp(c, 12), dp(c, 16), dp(c, 12));
         if (letter != null) {
@@ -300,6 +313,11 @@ final class Ui {
             TextView s = oneLine(text(c, subtitle, 13, ONV, 400));
             s.setPadding(0, dp(c, 4), 0, 0);
             tx.addView(s);
+        }
+        if (below != null) {
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(WRAP, WRAP);
+            bp.topMargin = dp(c, 8);
+            tx.addView(below, bp);
         }
         row.addView(tx, new LinearLayout.LayoutParams(0, WRAP, 1f));
         if (trailing != null) row.addView(trailing);

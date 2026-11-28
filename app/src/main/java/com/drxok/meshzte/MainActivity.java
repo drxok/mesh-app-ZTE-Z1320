@@ -457,14 +457,23 @@ public class MainActivity extends Activity {
                 String name = n.optString("DeviceName").replace("ZTE:", "");
                 String sp = n.optString("LinkSpeed");
                 String sub = n.optString("IpAddr") + (ctrl
-                        ? " · canais " + n.optString("Channel0") + " / " + n.optString("Channel1")
+                        ? " · ponto principal"
                         : " · " + ("ETH".equals(n.optString("AccessType")) ? "cabo" : "sem fio")
                         + (sp.isEmpty() || "0".equals(sp) ? "" : " " + sp + " Mbps"));
+                LinearLayout chans = Ui.hbox(this);
+                String c24 = n.optString("Channel0"), c5 = n.optString("Channel1"), c6 = n.optString("Channel2");
+                if (!c24.isEmpty() && !"0".equals(c24)) chans.addView(Ui.smallChip(this, "2.4 GHz · canal " + c24, Ui.S3, Ui.ON));
+                if (!c5.isEmpty() && !"0".equals(c5)) {
+                    boolean dfs = isDfs("5GHz", c5);
+                    chans.addView(Ui.smallChip(this, "5 GHz · canal " + c5 + (dfs ? " · DFS" : ""),
+                            dfs ? Ui.TER_C : Ui.S3, dfs ? Ui.ON_TER_C : Ui.ON), gapLeft(6));
+                }
+                if (!c6.isEmpty() && !"0".equals(c6)) chans.addView(Ui.smallChip(this, "6 GHz · canal " + c6, Ui.S3, Ui.ON), gapLeft(6));
                 View trailing = null;
                 if (ctrl) trailing = Ui.chip(this, "principal", Ui.SEC_C, Ui.ON_SEC_C);
                 else if ("100".equals(sp) || "10".equals(sp)) trailing = Ui.chip(this, sp + " Mbps", Ui.TER_C, Ui.ON_TER_C);
                 rows.add(Ui.listRow(this, initial(name), ctrl, ctrl ? Ui.PRI : Ui.SEC_C, ctrl ? Ui.ON_PRI : Ui.ON_SEC_C,
-                        name, sub, trailing));
+                        name, sub, trailing, chans.getChildCount() > 0 ? chans : null));
             }
             if (!rows.isEmpty()) content.addView(Ui.group(this, rows, Ui.S1));
 
