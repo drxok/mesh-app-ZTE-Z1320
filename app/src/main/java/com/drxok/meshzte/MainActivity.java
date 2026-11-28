@@ -76,9 +76,25 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        // sai da sessão ao fechar/minimizar: o mesh aceita poucas sessões ao mesmo tempo
+        final ZteClient cl = client;
+        if (cl != null && cl.isLoggedIn() && !isChangingConfigurations()) {
+            bg.execute(cl::logout);
+        }
+    }
+
+    @Override
+    protected void onRestart() {
+        super.onRestart();
+        if (client != null && content != null) showTab(currentTab);
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
-        bg.shutdownNow();
+        bg.shutdown();
     }
 
     // ================================================================= execução
@@ -106,6 +122,10 @@ public class MainActivity extends Activity {
                 ok = false;
             } catch (Exception e) {
                 result = e.getMessage() == null ? e.toString() : e.getMessage();
+                if (String.valueOf(result).contains("exceed_max_session")) {
+                    result = "O mesh está com o limite de sessões abertas. Saia da página no PC (ou feche a aba), "
+                            + "espere uns 5 minutos e toque em ↻.";
+                }
                 ok = false;
             }
             final Object r = result;
@@ -225,7 +245,10 @@ public class MainActivity extends Activity {
                     go.setEnabled(true);
                     pb.setVisibility(View.GONE);
                     if (fe != null) {
-                        errView.setText(fe);
+                        errView.setText(fe.contains("exceed_max_session")
+                                ? "O mesh está com o limite de sessões abertas. Saia da página no PC (ou feche a aba) "
+                                  + "e espere uns 5 minutos para as sessões antigas expirarem."
+                                : fe);
                         return;
                     }
                     SharedPreferences.Editor ed = prefs.edit().putString("host", h).putString("user", u);
@@ -716,6 +739,8 @@ public class MainActivity extends Activity {
             Button logout = Ui.button(this, "Sair (apagar senha salva)", false);
             logout.setOnClickListener(v -> {
                 prefs.edit().remove("pass").apply();
+                final ZteClient cl = client;
+                if (cl != null) bg.execute(cl::logout);
                 client = null;
                 buildLogin(null);
             });

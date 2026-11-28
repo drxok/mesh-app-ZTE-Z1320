@@ -39,6 +39,9 @@ public class ZteClient {
     private String pubKey = Crypto.DEFAULT_PUBKEY;
     private boolean loggedIn = false;
     private int timeoutMs = 15000;
+    /** Cookies da sessão (o mesh identifica o login por cookie). */
+    private final Map<String, String> cookies = new LinkedHashMap<>();
+    private String lastToken = null;
 
     public ZteClient(String host) {
         String h = host.trim();
@@ -63,6 +66,16 @@ public class ZteClient {
         c.setRequestProperty("Accept", "*/*");
         c.setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9");
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) MeshZTE/1.0");
+        synchronized (cookies) {
+            if (!cookies.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (Map.Entry<String, String> e : cookies.entrySet()) {
+                    if (sb.length() > 0) sb.append("; ");
+                    sb.append(e.getKey()).append('=').append(e.getValue());
+                }
+                c.setRequestProperty("Cookie", sb.toString());
+            }
+        }
         return c;
     }
 
@@ -73,6 +86,7 @@ public class ZteClient {
         int code = c.getResponseCode();
         lastCode = code;
         lastLocation = c.getHeaderField("Location");
+        storeCookies(c);
         InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
         if (in == null) return "";
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -118,6 +132,25 @@ public class ZteClient {
             return read(c);
         } finally {
             c.disconnect();
+        }
+    }
+
+    private void storeCookies(HttpURLConnection c) {
+        Map<String, List<String>> h = c.getHeaderFields();
+        if (h == null) return;
+        for (Map.Entry<String, List<String>> e : h.entrySet()) {
+            if (e.getKey() == null || !e.getKey().equalsIgnoreCase("Set-Cookie")) continue;
+            for (String v : e.getValue()) {
+                String first = v.split(";", 2)[0].trim();
+                int eq = first.indexOf('=');
+                if (eq <= 0) continue;
+                String name = first.substring(0, eq).trim();
+                String val = first.substring(eq + 1).trim();
+                boolean expired = v.toLowerCase().contains("max-age=0") || val.isEmpty() || "deleted".equals(val);
+                synchronized (cookies) {
+                    if (expired) cookies.remove(name); else cookies.put(name, val);
+                }
+            }
         }
     }
 
@@ -171,6 +204,7 @@ public class ZteClient {
     public synchronized void login() throws IOException, ZteException {
         if (user == null || pass == null) throw new ZteException("Informe usuário e senha");
         loggedIn = false;
+        synchronized (cookies) { cookies.clear(); }
         // igual ao navegador: abre a página inicial antes do login
         String home = rawGet("/");
         String pk0 = find(PUBKEY, home);
@@ -209,8 +243,23 @@ public class ZteClient {
         String main = rawGet("/");
         String pk = find(PUBKEY, main);
         if (pk != null) pubKey = pk.replace("\\n", "").replaceAll("\\s", "");
-        if (find(TMP_TOKEN, main) == null) throw new ZteException("Login não foi aceito pelo mesh");
+        String tk = unescapeJs(find(TMP_TOKEN, main));
+        if (tk == null) throw new ZteException("Login não foi aceito pelo mesh");
+        lastToken = tk;
         loggedIn = true;
+    }
+
+    /** Sai da sessão (libera a vaga no mesh, que aceita poucas sessões ao mesmo tempo). */
+    public synchronized void logout() {
+        if (!loggedIn) return;
+        try {
+            String t = lastToken != null ? lastToken : "";
+            rawPost("/?_type=loginData&_tag=logout_entry", "IF_LogOff=1&_sessionTOKEN=" + t, false);
+        } catch (Exception ignored) {
+        } finally {
+            loggedIn = false;
+            synchronized (cookies) { cookies.clear(); }
+        }
     }
 
     // -------------------------------------------------------------- SESSÃO
@@ -223,6 +272,7 @@ public class ZteClient {
             loggedIn = false;
             throw new SessionExpired();
         }
+        lastToken = t;
         return t;
     }
 
