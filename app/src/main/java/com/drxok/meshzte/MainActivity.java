@@ -4,20 +4,22 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Typeface;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -31,9 +33,11 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -52,11 +56,20 @@ public class MainActivity extends Activity {
 
     private LinearLayout content;
     private ScrollView scroll;
-    private TextView status;
     private ProgressBar progress;
-    private final List<Button> tabs = new ArrayList<>();
+    private LinearLayout nav;
     private int currentTab = 0;
     private int busy = 0;
+
+    // estado de tela
+    private ClientsData lastClients;
+    private String clientFilter = "all";
+    private String selectedMac = null;
+    private List<ZteClient.Ssid> lastSsids;
+    private boolean showDisabled = false;
+
+    private static final String[] TAB_NAMES = {"Início", "Aparelhos", "Wi-Fi", "Ajustes"};
+    private static final int[] TAB_ICONS = {R.drawable.ic_home, R.drawable.ic_devices, R.drawable.ic_wifi, R.drawable.ic_tune};
 
     @Override
     protected void onCreate(Bundle b) {
@@ -100,18 +113,19 @@ public class MainActivity extends Activity {
     // ================================================================= execução
 
     /** Roda em segundo plano; se a sessão expirou, faz login de novo e repete uma vez. */
-    private <T> void run(String msg, Job<T> job, Done<T> done) {
-        setBusy(true, msg);
+    private <T> void run(Job<T> job, Done<T> done) {
+        setBusy(true);
+        final ZteClient cl = client;
         bg.execute(() -> {
             Object result;
             boolean ok;
             try {
-                if (!client.isLoggedIn()) client.login();
+                if (!cl.isLoggedIn()) cl.login();
                 T v;
                 try {
                     v = job.run();
                 } catch (ZteClient.SessionExpired e) {
-                    client.login();
+                    cl.login();
                     v = job.run();
                 }
                 result = v;
@@ -124,7 +138,7 @@ public class MainActivity extends Activity {
                 result = e.getMessage() == null ? e.toString() : e.getMessage();
                 if (String.valueOf(result).contains("exceed_max_session")) {
                     result = "O mesh está com o limite de sessões abertas. Saia da página no PC (ou feche a aba), "
-                            + "espere uns 5 minutos e toque em ↻.";
+                            + "espere uns 5 minutos e atualize.";
                 }
                 ok = false;
             }
@@ -132,7 +146,7 @@ public class MainActivity extends Activity {
             final boolean good = ok;
             ui.post(() -> {
                 if (isFinishing()) return;
-                setBusy(false, null);
+                setBusy(false);
                 if (good) {
                     @SuppressWarnings("unchecked") T t = (T) r;
                     try {
@@ -147,76 +161,104 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void setBusy(boolean on, String msg) {
+    private void setBusy(boolean on) {
         busy += on ? 1 : -1;
         if (busy < 0) busy = 0;
-        if (progress != null) progress.setVisibility(busy > 0 ? View.VISIBLE : View.GONE);
-        if (status != null) {
-            if (busy > 0 && msg != null) status.setText(msg);
-            else if (busy == 0) status.setText(client != null ? client.getBase().replace("http://", "") : "");
-        }
+        if (progress != null) progress.setVisibility(busy > 0 ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    private AlertDialog show(AlertDialog.Builder b) {
+        AlertDialog d = b.create();
+        d.show();
+        Window w = d.getWindow();
+        if (w != null) w.setBackgroundDrawable(Ui.round(this, Ui.S2, 28));
+        return d;
+    }
+
+    private AlertDialog.Builder dialog(String title) {
+        return new AlertDialog.Builder(this).setTitle(title);
     }
 
     private void error(String m) {
-        new AlertDialog.Builder(this)
-                .setTitle("Ops")
-                .setMessage(m)
-                .setPositiveButton("OK", null)
-                .show();
+        show(dialog("Ops").setMessage(m).setPositiveButton("OK", null));
     }
 
     private void toast(String m) {
         Toast.makeText(this, m, Toast.LENGTH_LONG).show();
     }
 
-    private Context c() { return this; }
+    private void copy(String label, String v) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText(label, v));
+    }
+
+    private LinearLayout dialogBox() {
+        LinearLayout box = Ui.vbox(this);
+        box.setPadding(Ui.dp(this, 22), Ui.dp(this, 8), Ui.dp(this, 22), 0);
+        return box;
+    }
+
+    private CheckBox check(String text, boolean on) {
+        CheckBox cb = new CheckBox(this);
+        cb.setText(text);
+        cb.setTextColor(Ui.ON);
+        cb.setTextSize(15);
+        cb.setButtonTintList(ColorStateList.valueOf(Ui.PRI));
+        cb.setChecked(on);
+        return cb;
+    }
 
     // ================================================================= login
 
     private void buildLogin(String err) {
+        nav = null;
+        progress = null;
         ScrollView sv = new ScrollView(this);
         sv.setBackgroundColor(Ui.BG);
+        sv.setFillViewport(true);
         LinearLayout box = Ui.vbox(this);
-        int p = Ui.dp(this, 24);
-        box.setPadding(p, Ui.dp(this, 56), p, p);
+        box.setPadding(Ui.dp(this, 24), Ui.dp(this, 56), Ui.dp(this, 24), Ui.dp(this, 28));
         sv.addView(box);
 
-        TextView t = Ui.text(this, "Mesh ZTE", 28, Ui.TEXT);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(Ui.badge(this, Ui.PRI, R.drawable.ic_wifi, Ui.ON_PRI, 96));
+        TextView t = Ui.text(this, "Mesh ZTE", 44, Ui.ON, 800);
+        t.setPadding(0, Ui.dp(this, 24), 0, Ui.dp(this, 6));
         box.addView(t);
-        box.addView(Ui.text(this, "Z1320 · gerenciador local, sem nuvem", 14, Ui.MUTED));
-        box.addView(Ui.space(this, 28));
+        TextView sub = Ui.text(this, "Seu Z1320 direto pela rede de casa, sem nuvem.", 16, Ui.ONV, 400);
+        sub.setPadding(0, 0, 0, Ui.dp(this, 28));
+        box.addView(sub);
 
-        box.addView(Ui.text(this, "Endereço do mesh", 13, Ui.MUTED));
+        box.addView(Ui.fieldLabel(this, "Endereço"));
         EditText host = Ui.input(this, "192.168.1.1", prefs.getString("host", "192.168.1.1"), false);
         box.addView(host);
-        box.addView(Ui.text(this, "Usuário (etiqueta: CLARO_XXXXXX)", 13, Ui.MUTED));
+        box.addView(Ui.fieldLabel(this, "Usuário (etiqueta do mesh)"));
         EditText user = Ui.input(this, "CLARO_XXXXXX", prefs.getString("user", ""), false);
         box.addView(user);
-        box.addView(Ui.text(this, "Senha de admin", 13, Ui.MUTED));
+        box.addView(Ui.fieldLabel(this, "Senha de admin"));
         EditText pass = Ui.input(this, "senha da etiqueta", "", true);
         box.addView(pass);
-        CheckBox remember = new CheckBox(this);
-        remember.setText("Lembrar neste celular");
-        remember.setTextColor(Ui.TEXT);
-        remember.setChecked(true);
+        CheckBox remember = check("Lembrar neste celular", true);
         box.addView(remember);
 
-        TextView errView = Ui.text(this, err == null ? "" : err, 14, Ui.BAD);
-        errView.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        TextView errView = Ui.text(this, err == null ? "" : err, 14, Ui.ERR, 500);
+        errView.setPadding(Ui.dp(this, 6), Ui.dp(this, 10), 0, Ui.dp(this, 6));
         box.addView(errView);
 
-        Button go = Ui.button(this, "Entrar", true);
-        box.addView(go, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 48)));
+        TextView go = Ui.button(this, "Entrar", Ui.FILLED, 32, R.drawable.ic_arrow);
+        go.setTextSize(18);
+        box.addView(go, Ui.lp(this, Ui.MATCH, Ui.dp(this, 64), 12));
         ProgressBar pb = new ProgressBar(this);
+        pb.setIndeterminateTintList(ColorStateList.valueOf(Ui.PRI));
         pb.setVisibility(View.GONE);
-        box.addView(pb);
+        box.addView(pb, Ui.lp(this, Ui.MATCH, Ui.dp(this, 40), 12));
 
-        box.addView(Ui.space(this, 20));
-        box.addView(Ui.text(this,
-                "A senha fica salva só neste aparelho. O app conversa direto com o mesh pela rede de casa, "
-                        + "igual à página 192.168.1.1. Ao entrar pelo app, a sessão aberta no navegador do PC pode cair.",
-                12, Ui.MUTED));
+        View fill = new View(this);
+        box.addView(fill, new LinearLayout.LayoutParams(1, 0, 1f));
+        TextView note = Ui.text(this, "A senha fica só neste aparelho. O app sai da sessão ao fechar, "
+                + "para não ocupar vaga no mesh.", 12.5f, Ui.OUTLINE, 400);
+        note.setGravity(Gravity.CENTER);
+        note.setPadding(0, Ui.dp(this, 24), 0, 0);
+        box.addView(note);
 
         go.setOnClickListener(v -> {
             String h = host.getText().toString().trim();
@@ -227,6 +269,7 @@ public class MainActivity extends Activity {
                 return;
             }
             go.setEnabled(false);
+            go.setAlpha(.6f);
             pb.setVisibility(View.VISIBLE);
             errView.setText("");
             ZteClient cl = new ZteClient(h);
@@ -243,16 +286,18 @@ public class MainActivity extends Activity {
                 final String fe = e;
                 ui.post(() -> {
                     go.setEnabled(true);
+                    go.setAlpha(1f);
                     pb.setVisibility(View.GONE);
                     if (fe != null) {
                         errView.setText(fe.contains("exceed_max_session")
                                 ? "O mesh está com o limite de sessões abertas. Saia da página no PC (ou feche a aba) "
-                                  + "e espere uns 5 minutos para as sessões antigas expirarem."
+                                + "e espere uns 5 minutos para as sessões antigas expirarem."
                                 : fe);
                         return;
                     }
                     SharedPreferences.Editor ed = prefs.edit().putString("host", h).putString("user", u);
-                    if (remember.isChecked()) ed.putString("pass", pw); else ed.remove("pass");
+                    if (remember.isChecked()) ed.putString("pass", pw);
+                    else ed.remove("pass");
                     ed.apply();
                     client = cl;
                     buildMain();
@@ -266,59 +311,62 @@ public class MainActivity extends Activity {
     // ================================================================= estrutura principal
 
     private void buildMain() {
-        LinearLayout root = Ui.vbox(this);
+        FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Ui.BG);
 
-        LinearLayout top = Ui.hbox(this);
-        int p = Ui.dp(this, 16);
-        top.setPadding(p, Ui.dp(this, 14), p, Ui.dp(this, 8));
-        LinearLayout tt = Ui.vbox(this);
-        TextView title = Ui.text(this, "Mesh ZTE", 22, Ui.TEXT);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        tt.addView(title);
-        status = Ui.text(this, client.getBase().replace("http://", ""), 12, Ui.MUTED);
-        tt.addView(status);
-        top.addView(tt, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        progress = new ProgressBar(this);
-        progress.setVisibility(View.GONE);
-        top.addView(progress, new LinearLayout.LayoutParams(Ui.dp(this, 28), Ui.dp(this, 28)));
-        Button refresh = Ui.button(this, "↻", false);
-        refresh.setOnClickListener(v -> showTab(currentTab));
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(Ui.dp(this, 46), Ui.dp(this, 42));
-        rp.setMargins(Ui.dp(this, 8), 0, 0, 0);
-        top.addView(refresh, rp);
-        root.addView(top);
-
         scroll = new ScrollView(this);
+        scroll.setClipToPadding(false);
         content = Ui.vbox(this);
-        content.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 16));
+        content.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 120));
         scroll.addView(content);
-        root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(scroll, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
-        LinearLayout nav = Ui.hbox(this);
-        nav.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 8));
-        nav.setBackgroundColor(Ui.CARD);
-        String[] names = {"Início", "Aparelhos", "Wi-Fi", "Ajustes"};
-        tabs.clear();
-        for (int i = 0; i < names.length; i++) {
-            final int idx = i;
-            Button b = Ui.button(this, names[i], false);
-            b.setOnClickListener(v -> showTab(idx));
-            tabs.add(b);
-            nav.addView(b, Ui.weight(this));
-        }
-        root.addView(nav);
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminate(true);
+        progress.setIndeterminateTintList(ColorStateList.valueOf(Ui.PRI));
+        progress.setVisibility(View.INVISIBLE);
+        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 4), Gravity.TOP);
+        root.addView(progress, pp);
+
+        nav = Ui.hbox(this);
+        nav.setBackground(Ui.round(this, Ui.S3, 999));
+        nav.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
+        nav.setElevation(Ui.dp(this, 6));
+        FrameLayout.LayoutParams np = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 72), Gravity.BOTTOM);
+        np.setMargins(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 18));
+        root.addView(nav, np);
+
         setContentView(root);
     }
 
-    private void showTab(int i) {
-        currentTab = i;
-        for (int k = 0; k < tabs.size(); k++) {
-            Button b = tabs.get(k);
-            boolean sel = k == i;
-            b.setBackground(Ui.round(this, sel ? Ui.ACCENT : Ui.CARD2, 10));
-            b.setTextColor(sel ? android.graphics.Color.parseColor("#0B1F1D") : Ui.TEXT);
+    private void buildNav() {
+        nav.removeAllViews();
+        for (int i = 0; i < TAB_NAMES.length; i++) {
+            final int idx = i;
+            View item;
+            if (i == currentTab) {
+                TextView t = Ui.button(this, TAB_NAMES[i], Ui.FILLED, 999, TAB_ICONS[i]);
+                t.setTextSize(14);
+                t.setPadding(Ui.dp(this, 18), 0, Ui.dp(this, 20), 0);
+                item = t;
+                nav.addView(t, new LinearLayout.LayoutParams(Ui.WRAP, Ui.dp(this, 56)));
+            } else {
+                FrameLayout f = Ui.iconButton(this, TAB_ICONS[i], Color.TRANSPARENT, Ui.ONV, 56, 999, TAB_NAMES[i]);
+                item = f;
+                nav.addView(f);
+            }
+            item.setOnClickListener(v -> showTab(idx));
+            if (i < TAB_NAMES.length - 1) nav.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
         }
+    }
+
+    private void showTab(int i) {
+        if (i != currentTab) selectedMac = null;
+        currentTab = i;
+        buildNav();
         content.removeAllViews();
         scroll.scrollTo(0, 0);
         switch (i) {
@@ -329,99 +377,138 @@ public class MainActivity extends Activity {
         }
     }
 
+    private View refreshButton() {
+        View r = Ui.iconButton(this, R.drawable.ic_refresh, Ui.S2, Ui.ON, 52, 18, "Atualizar");
+        r.setOnClickListener(v -> showTab(currentTab));
+        return r;
+    }
+
+    private String host() {
+        return client.getBase().replace("http://", "");
+    }
+
     // ================================================================= INÍCIO
 
     static class HomeData {
-        Map<String, String> wan, dev, sntp;
-        String nodes;
+        Map<String, String> wan, sntp;
+        String nodes, clients;
     }
 
     private void loadHome() {
-        run("Lendo status…", () -> {
+        content.addView(Ui.header(this, "Mesh ZTE · " + host(), greeting(), refreshButton()));
+        run(() -> {
             HomeData d = new HomeData();
             d.wan = client.wanStatus();
             d.nodes = client.meshNodesJson();
+            d.clients = client.clientsJson();
             d.sntp = client.sntp();
-            try {
-                d.dev = client.deviceInfo();
-            } catch (ZteClient.SessionExpired e) {
-                throw e;
-            } catch (Exception e) {
-                d.dev = new HashMap<>();
-            }
             return d;
         }, d -> {
             if (currentTab != 0) return;
             content.removeAllViews();
+            content.addView(Ui.header(this, "Mesh ZTE · " + host(), greeting(), refreshButton()));
 
-            // Internet
-            content.addView(Ui.section(this, "Internet"));
-            LinearLayout inet = Ui.card(this);
-            String err = d.wan.get("ConnError");
-            boolean up = "ERROR_NONE".equals(err) && d.wan.get("IPAddress") != null
-                    && !d.wan.get("IPAddress").startsWith("0.");
-            inet.addView(Ui.row(this, "Situação", up ? "Conectado" : ("Problema: " + err), up ? Ui.OK : Ui.BAD));
-            inet.addView(Ui.row(this, "IP do mesh (WAN)", d.wan.get("IPAddress")));
-            inet.addView(Ui.row(this, "DNS", join(d.wan.get("DNS1"), d.wan.get("DNS2"))));
-            inet.addView(Ui.row(this, "Tipo", d.wan.get("WANCName") + " · " + d.wan.get("mode")));
-            inet.addView(Ui.row(this, "Conectado há", Ui.uptime(nz(d.wan.get("UpTime")))));
-            inet.addView(Ui.row(this, "Cabo WAN", nz(d.wan.get("eth.Status")) + " · " + nz(d.wan.get("eth.LinkSpeed")) + " Mbps"));
-            inet.addView(Ui.row(this, "Recebido / enviado",
-                    Ui.bytes(nz(d.wan.get("eth.BytesReceived"))) + " / " + Ui.bytes(nz(d.wan.get("eth.BytesSent")))));
+            // ---- herói: internet
             String ip = d.wan.get("IPAddress");
+            boolean up = "ERROR_NONE".equals(d.wan.get("ConnError")) && ip != null && !ip.startsWith("0.");
+            LinearLayout hero = Ui.card(this, up ? Ui.PRI_C : Ui.ERR_C, 36, 20);
+            int heroFg = up ? Ui.ON_PRI_C : Ui.ON_ERR_C;
+            LinearLayout top = Ui.hbox(this);
+            top.addView(up ? Ui.badge(this, Ui.PRI, R.drawable.ic_check, Ui.ON_PRI, 64)
+                    : Ui.badge(this, Ui.ERR, R.drawable.ic_warning, Ui.ON_ERR, 64));
+            LinearLayout tt = Ui.vbox(this);
+            tt.setPadding(Ui.dp(this, 14), 0, 0, 0);
+            tt.addView(Ui.text(this, up ? "Internet ok" : "Sem internet", 26, heroFg, 750));
+            TextView since = Ui.text(this, up ? "Conectado há " + Ui.uptime(nz(d.wan.get("UpTime")))
+                    : "Erro: " + nz(d.wan.get("ConnError")), 14, Ui.alpha(heroFg, .85f), 400);
+            since.setPadding(0, Ui.dp(this, 4), 0, 0);
+            tt.addView(since);
+            top.addView(tt, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+            hero.addView(top);
+
+            LinearLayout chips = Ui.hbox(this);
+            chips.setPadding(0, Ui.dp(this, 14), 0, 0);
+            TextView down = Ui.chip(this, "↓ " + Ui.bytes(nz(d.wan.get("eth.BytesReceived"))), Ui.PRI, Ui.ON_PRI);
+            TextView upl = Ui.chip(this, "↑ " + Ui.bytes(nz(d.wan.get("eth.BytesSent"))), Ui.PRI, Ui.ON_PRI);
+            TextView link = Ui.outlineChip(this, "Cabo " + linkSpeed(d.wan.get("eth.LinkSpeed")), Ui.PRI, heroFg);
+            chips.addView(down);
+            chips.addView(upl, gapLeft(8));
+            chips.addView(link, gapLeft(8));
+            hero.addView(chips);
+
+            String foot = "IP " + nz(ip);
             if (ip != null && (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172."))) {
-                TextView hint = Ui.text(this, "O mesh recebe um IP de rede local: ele está atrás de outro roteador "
-                        + "(provavelmente o modem da operadora em " + nz(d.wan.get("DNS1")) + ").", 12, Ui.WARN);
-                hint.setPadding(0, Ui.dp(this, 6), 0, 0);
-                inet.addView(hint);
+                foot += " · atrás de outro roteador (" + nz(d.wan.get("DNS1")) + ")";
             }
-            content.addView(inet);
+            TextView ft = Ui.text(this, foot, 12.5f, Ui.alpha(heroFg, .85f), 400);
+            ft.setPadding(0, Ui.dp(this, 14), 0, 0);
+            hero.addView(ft);
+            content.addView(hero);
 
-            // Mesh
-            content.addView(Ui.section(this, "Pontos do mesh"));
+            // ---- pontos do mesh
+            List<JSONObject> nodes = new ArrayList<>();
             try {
-                JSONObject ap = new JSONObject(d.nodes).getJSONObject("apData");
-                for (JSONObject n : instances(ap)) {
-                    LinearLayout cd = Ui.card(this);
-                    boolean ctrl = "controller".equals(n.optString("role"));
-                    cd.addView(Ui.title(this, n.optString("DeviceName") + (ctrl ? "  ·  principal" : "")));
-                    cd.addView(Ui.row(this, "Modelo", n.optString("ModelName")));
-                    cd.addView(Ui.row(this, "IP", n.optString("IpAddr")));
-                    String link = n.optString("AccessType");
-                    if (!ctrl) {
-                        String sp = n.optString("LinkSpeed");
-                        cd.addView(Ui.row(this, "Ligação", ("ETH".equals(link) ? "Cabo" : link)
-                                + (sp.isEmpty() || "0".equals(sp) ? "" : " · " + sp + " Mbps")));
-                    }
-                    cd.addView(Ui.row(this, "Canais", "2.4 GHz: " + n.optString("Channel0") + " · 5 GHz: " + n.optString("Channel1")));
-                    cd.addView(Ui.row(this, "Firmware", n.optString("SoftwareVer")));
-                    cd.addView(Ui.row(this, "MAC", n.optString("MacAddr")));
-                    content.addView(cd);
-                }
-            } catch (Exception e) {
-                content.addView(Ui.text(this, "Não consegui ler a topologia: " + e.getMessage(), 13, Ui.BAD));
+                nodes = instances(new JSONObject(d.nodes).getJSONObject("apData"));
+            } catch (Exception ignored) { }
+            content.addView(Ui.sectionTitle(this, "Pontos do mesh", nodes.size() + (nodes.size() == 1 ? " ativo" : " ativos")));
+            List<View> rows = new ArrayList<>();
+            for (JSONObject n : nodes) {
+                boolean ctrl = "controller".equals(n.optString("role"));
+                String name = n.optString("DeviceName").replace("ZTE:", "");
+                String sp = n.optString("LinkSpeed");
+                String sub = n.optString("IpAddr") + (ctrl
+                        ? " · canais " + n.optString("Channel0") + " / " + n.optString("Channel1")
+                        : " · " + ("ETH".equals(n.optString("AccessType")) ? "cabo" : "sem fio")
+                        + (sp.isEmpty() || "0".equals(sp) ? "" : " " + sp + " Mbps"));
+                View trailing = null;
+                if (ctrl) trailing = Ui.chip(this, "principal", Ui.SEC_C, Ui.ON_SEC_C);
+                else if ("100".equals(sp) || "10".equals(sp)) trailing = Ui.chip(this, sp + " Mbps", Ui.TER_C, Ui.ON_TER_C);
+                rows.add(Ui.listRow(this, initial(name), ctrl, ctrl ? Ui.PRI : Ui.SEC_C, ctrl ? Ui.ON_PRI : Ui.ON_SEC_C,
+                        name, sub, trailing));
             }
+            if (!rows.isEmpty()) content.addView(Ui.group(this, rows, Ui.S1));
 
-            // Hora
-            content.addView(Ui.section(this, "Hora do mesh"));
-            LinearLayout h = Ui.card(this);
-            h.addView(Ui.row(this, "Data e hora", nz(d.sntp.get("CurrentLocalTime")).replace('T', ' ')));
-            String sync = d.sntp.get("SynStatusCode");
-            h.addView(Ui.row(this, "Sincronização (código)", sync == null ? "—" : sync));
-            h.addView(Ui.row(this, "Servidor 1", d.sntp.get("NtpServer1")));
-            content.addView(h);
-
-            // Aparelho
-            if (d.dev != null && !d.dev.isEmpty()) {
-                content.addView(Ui.section(this, "Mesh principal"));
-                LinearLayout dv = Ui.card(this);
-                dv.addView(Ui.row(this, "Modelo", nz(d.dev.get("ManuFacturer")) + " " + nz(d.dev.get("ModelName"))));
-                dv.addView(Ui.row(this, "Firmware", d.dev.get("SoftwareVer")));
-                dv.addView(Ui.row(this, "Hardware", d.dev.get("HardwareVer")));
-                dv.addView(Ui.row(this, "Série", d.dev.get("SerialNumber")));
-                content.addView(dv);
-            }
+            // ---- mini cartões
+            int count = 0;
+            try {
+                count = new JSONObject(d.clients).getJSONObject("clientsData").optInt("MGET_INST_NUM", 0);
+            } catch (Exception ignored) { }
+            LinearLayout grid = Ui.hbox(this);
+            grid.setPadding(0, Ui.dp(this, 14), 0, 0);
+            String time = nz(d.sntp.get("CurrentLocalTime"));
+            String hhmm = time.length() >= 16 ? time.substring(11, 16) : time;
+            String code = d.sntp.get("SynStatusCode");
+            grid.addView(mini("Hora do mesh", hhmm, code == null ? "" : "Sinc. código " + code, Ui.TER),
+                    Ui.weighted(this, 0, 1, 0));
+            grid.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 10), 1));
+            View devs = mini("Aparelhos", String.valueOf(count), "conectados agora", Ui.ONV);
+            devs.setOnClickListener(v -> showTab(1));
+            grid.addView(devs, Ui.weighted(this, 0, 1, 0));
+            content.addView(grid);
         });
+    }
+
+    private View mini(String label, String big, String small, int smallColor) {
+        LinearLayout c = Ui.card(this, Ui.S2, 28, 16);
+        Ui.bg(c, Ui.round(this, Ui.S2, 28), Ui.alpha(Ui.ON, .12f));
+        c.addView(Ui.text(this, label, 13, Ui.ONV, 400));
+        TextView b = Ui.text(this, big, 30, Ui.ON, 750);
+        b.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+        c.addView(b);
+        c.addView(Ui.oneLine(Ui.text(this, small, 12.5f, smallColor, 500)));
+        return c;
+    }
+
+    private static String greeting() {
+        int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        return h < 12 ? "Bom dia" : (h < 18 ? "Boa tarde" : "Boa noite");
+    }
+
+    private static String linkSpeed(String mbps) {
+        if (mbps == null || mbps.isEmpty()) return "—";
+        if ("1000".equals(mbps)) return "1 Gbps";
+        if ("2500".equals(mbps)) return "2,5 Gbps";
+        return mbps + " Mbps";
     }
 
     // ================================================================= APARELHOS
@@ -432,7 +519,8 @@ public class MainActivity extends Activity {
     }
 
     private void loadClients() {
-        run("Lendo aparelhos…", () -> {
+        content.addView(Ui.header(this, "Carregando…", "Aparelhos", refreshButton()));
+        run(() -> {
             ClientsData d = new ClientsData();
             d.nodes = client.meshNodesJson();
             d.clients = client.clientsJson();
@@ -445,114 +533,218 @@ public class MainActivity extends Activity {
             }
             return d;
         }, d -> {
-            if (currentTab != 1) return;
-            content.removeAllViews();
-            Map<String, String> nodeNames = new HashMap<>();
-            try {
-                for (JSONObject n : instances(new JSONObject(d.nodes).getJSONObject("apData"))) {
-                    nodeNames.put(n.optString("instID"), n.optString("DeviceName"));
-                }
-            } catch (Exception ignored) { }
-
-            List<JSONObject> list = new ArrayList<>();
-            try {
-                list = instances(new JSONObject(d.clients).getJSONObject("clientsData"));
-            } catch (Exception e) {
-                content.addView(Ui.text(this, "Não consegui ler a lista: " + e.getMessage(), 13, Ui.BAD));
-            }
-            Collections.sort(list, (a, b) -> a.optString("HostName").compareToIgnoreCase(b.optString("HostName")));
-
-            content.addView(Ui.section(this, list.size() + " aparelhos conectados"));
-            List<String> seen = new ArrayList<>();
-            for (JSONObject cl : list) {
-                String mac = cl.optString("MacAddr").toLowerCase(Locale.US);
-                seen.add(mac);
-                boolean blocked = d.acl.blockedMacs.contains(mac);
-                LinearLayout cd = Ui.card(this);
-                LinearLayout head = Ui.hbox(this);
-                TextView name = Ui.title(this, cl.optString("HostName"));
-                head.addView(name, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-                if (blocked) head.addView(Ui.text(this, "BLOQUEADO", 12, Ui.BAD));
-                cd.addView(head);
-                String band = band(cl.optString("AccessType"));
-                String rssi = cl.optString("Rssi");
-                cd.addView(Ui.row(this, "Conexão", band + ("Cabo".equals(band) || rssi.isEmpty() ? "" : " · " + rssi + " dBm"),
-                        "Cabo".equals(band) ? Ui.TEXT : Ui.rssiColor(rssi)));
-                cd.addView(Ui.row(this, "IP", cl.optString("IpAddr")));
-                cd.addView(Ui.row(this, "MAC", mac));
-                String parent = nodeNames.get(cl.optString("parent"));
-                cd.addView(Ui.row(this, "Ligado em", parent != null ? parent : cl.optString("parent")));
-                cd.addView(Ui.row(this, "Conectado há", Ui.uptime(cl.optString("AssocTime"))));
-                cd.setOnClickListener(v -> clientMenu(cl.optString("HostName"), mac, blocked));
-                content.addView(cd);
-            }
-
-            // bloqueados que não estão conectados
-            List<String> others = new ArrayList<>();
-            for (String m : d.acl.blockedMacs) if (!seen.contains(m)) others.add(m);
-            if (!others.isEmpty()) {
-                content.addView(Ui.section(this, "Bloqueados (fora da rede)"));
-                for (String m : others) {
-                    LinearLayout cd = Ui.card(this);
-                    String nm = null;
-                    for (ZteClient.AclRule r : d.acl.rules) if (m.equalsIgnoreCase(r.mac)) nm = r.name;
-                    cd.addView(Ui.title(this, nm != null ? nm : m));
-                    cd.addView(Ui.row(this, "MAC", m));
-                    cd.setOnClickListener(v -> clientMenu(m, m, true));
-                    content.addView(cd);
-                }
-            }
-            content.addView(Ui.text(this, "Toque num aparelho para renomear ou bloquear.", 12, Ui.MUTED));
+            lastClients = d;
+            if (currentTab == 1) renderClients();
         });
     }
 
-    private void clientMenu(String name, String mac, boolean blocked) {
-        String[] opts = {"Renomear", blocked ? "Desbloquear" : "Bloquear no Wi-Fi", "Copiar MAC"};
-        new AlertDialog.Builder(this)
-                .setTitle(name)
-                .setItems(opts, (dlg, which) -> {
-                    if (which == 0) renameDialog(name, mac);
-                    else if (which == 1) {
-                        if (blocked) unblock(mac); else confirmBlock(name, mac);
-                    } else {
-                        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                        cm.setPrimaryClip(ClipData.newPlainText("mac", mac));
-                        toast("MAC copiado");
-                    }
-                })
-                .show();
+    private void renderClients() {
+        ClientsData d = lastClients;
+        content.removeAllViews();
+        Map<String, String> nodeNames = new LinkedHashMap<>();
+        try {
+            for (JSONObject n : instances(new JSONObject(d.nodes).getJSONObject("apData"))) {
+                nodeNames.put(n.optString("instID"), n.optString("DeviceName").replace("ZTE:", ""));
+            }
+        } catch (Exception ignored) { }
+        List<JSONObject> all = new ArrayList<>();
+        try {
+            all = instances(new JSONObject(d.clients).getJSONObject("clientsData"));
+        } catch (Exception ignored) { }
+        Collections.sort(all, (a, b) -> a.optString("HostName").compareToIgnoreCase(b.optString("HostName")));
+
+        content.addView(Ui.header(this, all.size() + " conectados", "Aparelhos", refreshButton()));
+
+        // filtros
+        int n5 = 0, n24 = 0, nEth = 0;
+        for (JSONObject c : all) {
+            String t = c.optString("AccessType");
+            if ("2".equals(t)) n5++;
+            else if ("1".equals(t)) n24++;
+            else if ("0".equals(t)) nEth++;
+        }
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout fr = Ui.hbox(this);
+        String[][] filters = {{"all", "Todos"}, {"5", "5 GHz · " + n5}, {"2.4", "2.4 GHz · " + n24}, {"eth", "Cabo · " + nEth}};
+        for (String[] f : filters) {
+            TextView chip = Ui.filterChip(this, f[1], f[0].equals(clientFilter));
+            chip.setOnClickListener(v -> {
+                clientFilter = f[0];
+                renderClients();
+            });
+            fr.addView(chip);
+        }
+        hs.addView(fr);
+        content.addView(hs);
+
+        // aparelho selecionado
+        if (selectedMac != null) {
+            JSONObject sel = null;
+            for (JSONObject c : all) if (selectedMac.equals(c.optString("MacAddr").toLowerCase(Locale.US))) sel = c;
+            boolean blocked = d.acl.blockedMacs.contains(selectedMac);
+            String name = sel != null ? sel.optString("HostName") : selectedMac;
+            String sub = sel != null
+                    ? sel.optString("IpAddr") + " · " + band(sel.optString("AccessType"))
+                    + (rssiOk(sel) ? " · " + sel.optString("Rssi") + " dBm" : "")
+                    + " · " + nz(nodeNames.get(sel.optString("parent")))
+                    : "fora da rede";
+            content.addView(selectedCard(name, sub, selectedMac, blocked));
+        }
+
+        // agrupados por ponto do mesh
+        Map<String, List<JSONObject>> byParent = new LinkedHashMap<>();
+        for (String id : nodeNames.keySet()) byParent.put(id, new ArrayList<>());
+        for (JSONObject c : all) {
+            if (!matchesFilter(c)) continue;
+            String p = c.optString("parent");
+            if (!byParent.containsKey(p)) byParent.put(p, new ArrayList<>());
+            byParent.get(p).add(c);
+        }
+        boolean any = false;
+        for (Map.Entry<String, List<JSONObject>> e : byParent.entrySet()) {
+            if (e.getValue().isEmpty()) continue;
+            any = true;
+            String pn = nodeNames.containsKey(e.getKey()) ? nodeNames.get(e.getKey()) : e.getKey();
+            boolean ctrl = "MESH.CONTROLLER".equals(e.getKey());
+            content.addView(Ui.groupLabel(this, pn + (ctrl ? " · principal" : "")));
+            List<View> rows = new ArrayList<>();
+            for (JSONObject c : e.getValue()) {
+                String mac = c.optString("MacAddr").toLowerCase(Locale.US);
+                boolean blocked = d.acl.blockedMacs.contains(mac);
+                View trailing;
+                if (blocked) trailing = Ui.chip(this, "bloq.", Ui.ERR_C, Ui.ON_ERR_C);
+                else if (rssiOk(c)) trailing = Ui.text(this, c.optString("Rssi"), 13, Ui.rssiColor(c.optString("Rssi")), 700);
+                else trailing = Ui.text(this, "cabo", 13, Ui.ONV, 600);
+                String name = c.optString("HostName");
+                LinearLayout row = Ui.listRow(this, initial(name), false,
+                        mac.equals(selectedMac) ? Ui.TER : Ui.SEC_C, mac.equals(selectedMac) ? Ui.TER_C : Ui.ON_SEC_C,
+                        name, c.optString("IpAddr") + " · " + band(c.optString("AccessType")), trailing);
+                row.setOnClickListener(v -> {
+                    selectedMac = mac.equals(selectedMac) ? null : mac;
+                    renderClients();
+                    if (selectedMac != null) scroll.smoothScrollTo(0, 0);
+                });
+                rows.add(row);
+            }
+            content.addView(Ui.group(this, rows, Ui.S1));
+        }
+        if (!any) {
+            TextView t = Ui.text(this, "Nenhum aparelho nesse filtro.", 14, Ui.ONV, 400);
+            t.setPadding(Ui.dp(this, 8), Ui.dp(this, 20), 0, 0);
+            content.addView(t);
+        }
+
+        // bloqueados fora da rede
+        List<String> seen = new ArrayList<>();
+        for (JSONObject c : all) seen.add(c.optString("MacAddr").toLowerCase(Locale.US));
+        List<View> off = new ArrayList<>();
+        for (String m : d.acl.blockedMacs) {
+            if (seen.contains(m)) continue;
+            String nm = null;
+            for (ZteClient.AclRule r : d.acl.rules) if (m.equalsIgnoreCase(r.mac)) nm = r.name;
+            LinearLayout row = Ui.listRow(this, "!", false, Ui.ERR_C, Ui.ON_ERR_C, nm != null ? nm : m, m,
+                    Ui.chip(this, "bloq.", Ui.ERR_C, Ui.ON_ERR_C));
+            row.setOnClickListener(v -> {
+                selectedMac = m;
+                renderClients();
+                scroll.smoothScrollTo(0, 0);
+            });
+            off.add(row);
+        }
+        if (!off.isEmpty()) {
+            content.addView(Ui.groupLabel(this, "Bloqueados fora da rede"));
+            content.addView(Ui.group(this, off, Ui.S1));
+        }
+        TextView hint = Ui.text(this, "Toque num aparelho para renomear ou bloquear.", 12.5f, Ui.OUTLINE, 400);
+        hint.setPadding(Ui.dp(this, 8), Ui.dp(this, 16), 0, 0);
+        content.addView(hint);
+    }
+
+    private View selectedCard(String name, String sub, String mac, boolean blocked) {
+        LinearLayout card = Ui.card(this, Ui.S2, 32, 16);
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP);
+        cp.topMargin = Ui.dp(this, 14);
+        card.setLayoutParams(cp);
+        LinearLayout top = Ui.hbox(this);
+        TextView av = Ui.text(this, initial(name), 18, Color.parseColor("#5A1A04"), 800);
+        av.setGravity(Gravity.CENTER);
+        av.setBackground(Ui.round(this, Ui.TER, 16));
+        top.addView(av, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        LinearLayout tx = Ui.vbox(this);
+        tx.setPadding(Ui.dp(this, 12), 0, 0, 0);
+        tx.addView(Ui.oneLine(Ui.text(this, name, 17, Ui.ON, 700)));
+        TextView s = Ui.text(this, sub, 13, Ui.ONV, 400);
+        s.setPadding(0, Ui.dp(this, 4), 0, 0);
+        tx.addView(s);
+        TextView m = Ui.text(this, mac, 12.5f, Ui.OUTLINE, 400);
+        m.setPadding(0, Ui.dp(this, 3), 0, 0);
+        m.setOnClickListener(v -> {
+            copy("mac", mac);
+            toast("MAC copiado");
+        });
+        tx.addView(m);
+        top.addView(tx, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+        card.addView(top);
+
+        LinearLayout btns = Ui.hbox(this);
+        btns.setPadding(0, Ui.dp(this, 14), 0, 0);
+        TextView ren = Ui.button(this, "Renomear", Ui.NEUTRAL, 24, 0);
+        TextView act = blocked ? Ui.button(this, "Desbloquear", Ui.FILLED, 14, 0)
+                : Ui.button(this, "Bloquear", Ui.ERROR, 14, 0);
+        btns.addView(ren, Ui.weighted(this, 48, 1, 0));
+        btns.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
+        btns.addView(act, Ui.weighted(this, 48, 1, 0));
+        card.addView(btns);
+        ren.setOnClickListener(v -> renameDialog(name, mac));
+        act.setOnClickListener(v -> {
+            if (blocked) unblock(mac);
+            else confirmBlock(name, mac);
+        });
+        return card;
+    }
+
+    private boolean matchesFilter(JSONObject c) {
+        String t = c.optString("AccessType");
+        switch (clientFilter) {
+            case "5": return "2".equals(t);
+            case "2.4": return "1".equals(t);
+            case "eth": return "0".equals(t);
+            default: return true;
+        }
+    }
+
+    private static boolean rssiOk(JSONObject c) {
+        String r = c.optString("Rssi");
+        return !r.isEmpty() && !"0".equals(r) && !"0".equals(c.optString("AccessType"));
     }
 
     private void renameDialog(String name, String mac) {
-        LinearLayout box = Ui.vbox(this);
-        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText e = Ui.input(this, "Nome", name.equals(mac) ? "" : name, false);
+        LinearLayout box = dialogBox();
+        EditText e = Ui.input(this, "Nome", name.equalsIgnoreCase(mac) ? "" : name, false);
         box.addView(e);
-        new AlertDialog.Builder(this)
-                .setTitle("Renomear")
+        show(dialog("Renomear")
                 .setView(box)
-                .setPositiveButton("Salvar", (d, w) -> {
+                .setPositiveButton("Salvar", (dd, w) -> {
                     String n = e.getText().toString().trim();
                     if (n.isEmpty()) return;
-                    run("Renomeando…", () -> {
+                    run(() -> {
                         client.renameClient(mac, n);
                         return true;
                     }, ok -> {
                         toast("Renomeado");
-                        showTab(1);
+                        loadClients();
                     });
                 })
-                .setNegativeButton("Cancelar", null)
-                .show();
+                .setNegativeButton("Cancelar", null));
     }
 
     private void confirmBlock(String name, String mac) {
-        new AlertDialog.Builder(this)
-                .setTitle("Bloquear " + name + "?")
-                .setMessage("O aparelho será desconectado do Wi-Fi e não vai conseguir voltar até você desbloquear.\n\n"
+        show(dialog("Bloquear " + name + "?")
+                .setMessage("O aparelho sai do Wi-Fi e não volta até você desbloquear.\n\n"
                         + "O app liga a \"Lista negra\" nas redes ativas (nunca a White List). "
-                        + "Aparelhos ligados por cabo não são afetados.")
-                .setPositiveButton("Bloquear", (d, w) -> run("Bloqueando…", () -> {
+                        + "Aparelhos no cabo não são afetados.")
+                .setPositiveButton("Bloquear", (dd, w) -> run(() -> {
                     List<String> enabled = new ArrayList<>();
                     for (ZteClient.Ssid s : client.ssids()) if (s.enabled()) enabled.add(s.id());
                     String inst = client.block(mac, name, enabled);
@@ -560,10 +752,9 @@ public class MainActivity extends Activity {
                     return true;
                 }, ok -> {
                     toast("Bloqueado");
-                    showTab(1);
+                    loadClientsKeep();
                 }))
-                .setNegativeButton("Cancelar", null)
-                .show();
+                .setNegativeButton("Cancelar", null));
     }
 
     private void unblock(String mac) {
@@ -575,14 +766,22 @@ public class MainActivity extends Activity {
             nm = i > 0 ? saved.substring(i + 1) : "";
         }
         final String fi = inst, fn = nm;
-        run("Desbloqueando…", () -> {
+        run(() -> {
             client.unblock(mac, fi, fn);
             return true;
         }, ok -> {
             prefs.edit().remove("blk_" + mac).apply();
             toast("Desbloqueado");
-            showTab(1);
+            loadClientsKeep();
         });
+    }
+
+    /** Recarrega a lista mantendo o aparelho selecionado. */
+    private void loadClientsKeep() {
+        String keep = selectedMac;
+        content.removeAllViews();
+        loadClients();
+        selectedMac = keep;
     }
 
     private static String safeName(String n) {
@@ -594,95 +793,254 @@ public class MainActivity extends Activity {
     // ================================================================= WI-FI
 
     private void loadWifi() {
-        run("Lendo redes…", () -> client.ssids(), list -> {
-            if (currentTab != 2) return;
-            content.removeAllViews();
-            List<ZteClient.Ssid> on = new ArrayList<>(), off = new ArrayList<>();
-            for (ZteClient.Ssid s : list) (s.enabled() ? on : off).add(s);
-            content.addView(Ui.section(this, "Redes ligadas"));
-            for (ZteClient.Ssid s : on) content.addView(ssidCard(s));
-            content.addView(Ui.section(this, "Redes desligadas (podem virar rede de visitante)"));
-            for (ZteClient.Ssid s : off) content.addView(ssidCard(s));
+        content.addView(Ui.header(this, "Carregando…", "Wi-Fi", null));
+        run(() -> client.ssids(), list -> {
+            lastSsids = list;
+            if (currentTab == 2) renderWifi();
         });
     }
 
-    private View ssidCard(ZteClient.Ssid s) {
-        LinearLayout cd = Ui.card(this);
-        LinearLayout head = Ui.hbox(this);
-        head.addView(Ui.title(this, s.name()), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        head.addView(Ui.text(this, s.enabled() ? "LIGADA" : "DESLIGADA", 12, s.enabled() ? Ui.OK : Ui.MUTED));
-        cd.addView(head);
-        cd.addView(Ui.row(this, "Faixa", nz(s.band)));
-        cd.addView(Ui.row(this, "Identificação", s.ap.get("Alias") + (s.guest() ? " · visitante" : "")));
-        cd.addView(Ui.row(this, "Segurança", s.editable() ? "WPA2 (AES)" : nz(s.ap.get("BeaconType"))));
-        if (s.hidden()) cd.addView(Ui.row(this, "Oculta", "Sim", Ui.WARN));
+    private void renderWifi() {
+        List<ZteClient.Ssid> list = lastSsids;
+        content.removeAllViews();
+        int on = 0;
+        for (ZteClient.Ssid s : list) if (s.enabled()) on++;
+        content.addView(Ui.header(this, on + (on == 1 ? " rede ligada" : " redes ligadas"), "Wi-Fi", null));
+        if (list.isEmpty()) return;
 
-        LinearLayout btns = Ui.hbox(this);
-        Button see = Ui.button(this, "Ver senha", false);
-        Button edit = Ui.button(this, "Editar", true);
-        btns.addView(see, Ui.weight(this));
-        btns.addView(edit, Ui.weight(this));
-        cd.addView(btns);
-        see.setOnClickListener(v -> run("Buscando senha…", () -> client.wifiPassword(s), pw -> {
-            new AlertDialog.Builder(this)
-                    .setTitle(s.name())
-                    .setMessage(pw)
-                    .setPositiveButton("Copiar", (d, w) -> {
-                        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                        cm.setPrimaryClip(ClipData.newPlainText("wifi", pw));
-                        toast("Senha copiada");
-                    })
-                    .setNegativeButton("Fechar", null)
-                    .show();
-        }));
-        edit.setOnClickListener(v -> {
-            if (!s.editable()) {
-                error("Essa rede usa um modo de segurança que o app ainda não edita. Use a página web.");
+        // rede principal = nome do SSID1 (junta 2.4 e 5 GHz com o mesmo nome)
+        String mainName = list.get(0).name();
+        List<ZteClient.Ssid> main = new ArrayList<>(), others = new ArrayList<>(), disabled = new ArrayList<>();
+        for (ZteClient.Ssid s : list) {
+            if (s.name() != null && s.name().equals(mainName) && (s.enabled() || s == list.get(0))) main.add(s);
+            else if (s.enabled()) others.add(s);
+            else disabled.add(s);
+        }
+        content.addView(heroWifi(main));
+
+        if (!others.isEmpty()) {
+            content.addView(Ui.groupLabel(this, "Outras redes"));
+            List<View> rows = new ArrayList<>();
+            for (ZteClient.Ssid s : others) rows.add(ssidRow(s));
+            content.addView(Ui.group(this, rows, Ui.S1));
+        }
+
+        if (!disabled.isEmpty()) {
+            LinearLayout head = Ui.hbox(this);
+            TextView lbl = Ui.groupLabel(this, disabled.size() + " redes desligadas");
+            head.addView(lbl, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+            TextView tog = Ui.text(this, showDisabled ? "Ocultar" : "Mostrar", 14, Ui.PRI, 650);
+            tog.setPadding(Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 8), Ui.dp(this, 8));
+            tog.setOnClickListener(v -> {
+                showDisabled = !showDisabled;
+                renderWifi();
+            });
+            head.addView(tog);
+            content.addView(head);
+            if (showDisabled) {
+                List<View> rows = new ArrayList<>();
+                for (ZteClient.Ssid s : disabled) rows.add(ssidRow(s));
+                content.addView(Ui.group(this, rows, Ui.S1));
+            }
+
+            // criar rede de visitante
+            ZteClient.Ssid guest = disabled.get(0);
+            for (ZteClient.Ssid s : disabled) if ("2.4GHz".equals(s.band)) { guest = s; break; }
+            final ZteClient.Ssid g = guest;
+            LinearLayout add = Ui.hbox(this);
+            Ui.bg(add, Ui.outlined(this, Ui.OUTLINE, 28, true), Ui.alpha(Ui.ON, .12f));
+            add.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
+            FrameLayout plus = Ui.iconButton(this, R.drawable.ic_plus, Ui.TER_C, Ui.ON_TER_C, 44, 14, null);
+            plus.setClickable(false);
+            add.addView(plus);
+            LinearLayout tx = Ui.vbox(this);
+            tx.setPadding(Ui.dp(this, 14), 0, 0, 0);
+            tx.addView(Ui.text(this, "Criar rede de visitante", 16, Ui.ON, 650));
+            TextView st = Ui.text(this, "Liga a " + g.ap.get("Alias") + " (" + nz(g.band) + ") com nome e senha próprios", 13, Ui.ONV, 400);
+            st.setPadding(0, Ui.dp(this, 4), 0, 0);
+            tx.addView(st);
+            add.addView(tx, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+            add.setOnClickListener(v -> editSsid(g, "", "Visitantes", true));
+            content.addView(add, Ui.lp(this, Ui.MATCH, Ui.WRAP, 14));
+        }
+    }
+
+    private View heroWifi(List<ZteClient.Ssid> group) {
+        ZteClient.Ssid first = group.get(0);
+        LinearLayout hero = Ui.card(this, Ui.PRI_C, 40, 20);
+        hero.setBackground(Ui.shape(this, Ui.PRI_C, 40, 40, 40, 16));
+        TextView cap = Ui.text(this, "REDE PRINCIPAL", 13, Ui.alpha(Ui.ON_PRI_C, .85f), 650);
+        cap.setLetterSpacing(0.05f);
+        hero.addView(cap);
+        TextView nm = Ui.oneLine(Ui.text(this, first.name(), 30, Ui.ON_PRI_C, 800));
+        nm.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 14));
+        hero.addView(nm);
+
+        LinearLayout pw = Ui.hbox(this);
+        pw.setBackground(Ui.round(this, Ui.ON_PRI, 20));
+        pw.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
+        TextView pwText = Ui.oneLine(Ui.text(this, "••••••••••", 18, Ui.ON_PRI_C, 500));
+        pw.addView(pwText, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+        FrameLayout eye = Ui.iconButton(this, R.drawable.ic_eye, Ui.PRI_C, Ui.ON_PRI_C, 44, 22, "Mostrar senha");
+        FrameLayout cp = Ui.iconButton(this, R.drawable.ic_copy, Ui.PRI_C, Ui.ON_PRI_C, 44, 14, "Copiar senha");
+        pw.addView(eye);
+        pw.addView(cp, gapLeft(8));
+        hero.addView(pw);
+        final String[] cached = {null};
+        eye.setOnClickListener(v -> {
+            if (cached[0] != null) {
+                boolean shown = !pwText.getText().toString().startsWith("•");
+                pwText.setText(shown ? "••••••••••" : cached[0]);
                 return;
             }
-            run("Buscando senha…", () -> client.wifiPassword(s), pw -> editSsid(s, pw));
+            run(() -> client.wifiPassword(first), p -> {
+                cached[0] = p;
+                pwText.setText(p);
+            });
         });
-        return cd;
+        cp.setOnClickListener(v -> {
+            if (cached[0] != null) {
+                copy("wifi", cached[0]);
+                toast("Senha copiada");
+                return;
+            }
+            run(() -> client.wifiPassword(first), p -> {
+                cached[0] = p;
+                copy("wifi", p);
+                toast("Senha copiada");
+            });
+        });
+
+        LinearLayout bands = Ui.hbox(this);
+        bands.setPadding(0, Ui.dp(this, 14), 0, 0);
+        for (int i = 0; i < group.size(); i++) {
+            ZteClient.Ssid s = group.get(i);
+            TextView c = s.enabled()
+                    ? Ui.chip(this, nz(s.band).replace("GHz", " GHz") + " · ligada", Ui.PRI, Ui.ON_PRI)
+                    : Ui.outlineChip(this, nz(s.band).replace("GHz", " GHz") + " · desligada", Ui.PRI, Ui.ON_PRI_C);
+            c.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, Ui.WRAP, 1f);
+            if (i > 0) p.leftMargin = Ui.dp(this, 8);
+            bands.addView(c, p);
+        }
+        hero.addView(bands);
+
+        LinearLayout btns = Ui.hbox(this);
+        btns.setPadding(0, Ui.dp(this, 10), 0, 0);
+        TextView edit = Ui.button(this, "Editar", Ui.ON_HERO, 26, 0);
+        TextView share = Ui.button(this, "Compartilhar", Ui.HERO_OUTLINE, 16, R.drawable.ic_share);
+        btns.addView(edit, Ui.weighted(this, 52, 1, 0));
+        btns.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
+        btns.addView(share, Ui.weighted(this, 52, 1, 0));
+        hero.addView(btns);
+        edit.setOnClickListener(v -> run(() -> client.wifiPassword(first), p -> editGroup(group, p)));
+        share.setOnClickListener(v -> run(() -> client.wifiPassword(first), p -> {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_TEXT, "Wi-Fi: " + first.name() + "\nSenha: " + p);
+            startActivity(Intent.createChooser(i, "Compartilhar Wi-Fi"));
+        }));
+        return hero;
     }
 
-    private void editSsid(ZteClient.Ssid s, String currentPw) {
-        LinearLayout box = Ui.vbox(this);
-        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        box.addView(Ui.text(this, "Nome da rede", 13, Ui.MUTED));
-        EditText name = Ui.input(this, "Nome", s.name(), false);
+    private View ssidRow(ZteClient.Ssid s) {
+        FrameLayout tg = Ui.toggle(this, s.enabled());
+        String sub = s.ap.get("Alias") + " · " + nz(s.band).replace("GHz", " GHz")
+                + (s.enabled() ? (s.hidden() ? " · oculta" : " · WPA2") : " · desligada");
+        LinearLayout row = Ui.listRow(this, null, false, 0, 0, s.name(), sub, tg);
+        row.setOnClickListener(v -> run(() -> client.wifiPassword(s), p -> editSsid(s, p, s.name(), s.enabled())));
+        tg.setOnClickListener(v -> run(() -> client.wifiPassword(s), p -> {
+            if (p != null && p.length() >= 8 && p.length() <= 63 && s.editable()) {
+                run(() -> {
+                    client.saveSsid(s, s.name(), p, !s.enabled(), s.hidden());
+                    return true;
+                }, ok -> {
+                    toast(s.enabled() ? "Rede desligada" : "Rede ligada");
+                    loadWifiAgain();
+                });
+            } else {
+                editSsid(s, "", s.name(), true);
+            }
+        }));
+        return row;
+    }
+
+    private void loadWifiAgain() {
+        content.removeAllViews();
+        loadWifi();
+    }
+
+    /** Edita nome/senha de todas as faixas da rede principal de uma vez. */
+    private void editGroup(List<ZteClient.Ssid> group, String currentPw) {
+        LinearLayout box = dialogBox();
+        box.addView(Ui.fieldLabel(this, "Nome da rede"));
+        EditText name = Ui.input(this, "Nome", group.get(0).name(), false);
         box.addView(name);
-        box.addView(Ui.text(this, "Senha (8 a 63 caracteres)", 13, Ui.MUTED));
-        EditText pw = Ui.input(this, "Senha", currentPw != null && currentPw.trim().length() >= 8 ? currentPw : "", false);
+        box.addView(Ui.fieldLabel(this, "Senha (8 a 63 caracteres)"));
+        EditText pw = Ui.input(this, "Senha", validPw(currentPw) ? currentPw : "", false);
         box.addView(pw);
-        CheckBox enable = new CheckBox(this);
-        enable.setText("Rede ligada");
-        enable.setTextColor(Ui.TEXT);
-        enable.setChecked(s.enabled());
-        box.addView(enable);
-        CheckBox hide = new CheckBox(this);
-        hide.setText("Ocultar nome da rede");
-        hide.setTextColor(Ui.TEXT);
-        hide.setChecked(s.hidden());
+        CheckBox hide = check("Ocultar nome da rede", group.get(0).hidden());
         box.addView(hide);
-        box.addView(Ui.text(this, "Se você estiver conectado nessa rede, o celular vai cair e precisar reconectar.", 12, Ui.WARN));
+        TextView warn = Ui.text(this, "Vale para " + group.size() + (group.size() == 1 ? " faixa" : " faixas")
+                + ". Se você estiver nessa rede, o celular vai cair e reconectar.", 12.5f, Ui.TER, 400);
+        warn.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), 0, Ui.dp(this, 4));
+        box.addView(warn);
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
-        new AlertDialog.Builder(this)
-                .setTitle("Editar " + s.ap.get("Alias") + " (" + nz(s.band) + ")")
+        show(dialog("Editar " + group.get(0).name())
                 .setView(sv)
-                .setPositiveButton("Salvar", (d, w) -> {
+                .setPositiveButton("Salvar", (dd, w) -> {
                     String n = name.getText().toString().trim();
                     String p = pw.getText().toString();
-                    run("Salvando Wi-Fi…", () -> {
-                        client.saveSsid(s, n, p, enable.isChecked(), hide.isChecked());
+                    boolean h = hide.isChecked();
+                    run(() -> {
+                        for (ZteClient.Ssid s : group) client.saveSsid(s, n, p, s.enabled(), h);
                         return true;
                     }, ok -> {
                         toast("Wi-Fi salvo");
-                        showTab(2);
+                        loadWifiAgain();
                     });
                 })
-                .setNegativeButton("Cancelar", null)
-                .show();
+                .setNegativeButton("Cancelar", null));
+    }
+
+    private void editSsid(ZteClient.Ssid s, String currentPw, String suggestedName, boolean enable) {
+        if (!s.editable()) {
+            error("Essa rede usa um modo de segurança que o app ainda não edita. Use a página web.");
+            return;
+        }
+        LinearLayout box = dialogBox();
+        box.addView(Ui.fieldLabel(this, "Nome da rede"));
+        EditText name = Ui.input(this, "Nome", suggestedName, false);
+        box.addView(name);
+        box.addView(Ui.fieldLabel(this, "Senha (8 a 63 caracteres)"));
+        EditText pw = Ui.input(this, "Senha", validPw(currentPw) ? currentPw : "", false);
+        box.addView(pw);
+        CheckBox en = check("Rede ligada", enable);
+        box.addView(en);
+        CheckBox hide = check("Ocultar nome da rede", s.hidden());
+        box.addView(hide);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+        show(dialog(s.ap.get("Alias") + " · " + nz(s.band).replace("GHz", " GHz"))
+                .setView(sv)
+                .setPositiveButton("Salvar", (dd, w) -> {
+                    String n = name.getText().toString().trim();
+                    String p = pw.getText().toString();
+                    boolean e = en.isChecked(), h = hide.isChecked();
+                    run(() -> {
+                        client.saveSsid(s, n, p, e, h);
+                        return true;
+                    }, ok -> {
+                        toast("Wi-Fi salvo");
+                        loadWifiAgain();
+                    });
+                })
+                .setNegativeButton("Cancelar", null));
+    }
+
+    private static boolean validPw(String p) {
+        return p != null && p.trim().length() >= 8 && p.length() <= 63;
     }
 
     // ================================================================= AJUSTES
@@ -690,53 +1048,94 @@ public class MainActivity extends Activity {
     static class SettingsData {
         List<ZteClient.Radio> radios;
         Map<String, String> sntp;
+        Map<String, String> dev;
     }
 
     private void loadSettings() {
-        run("Lendo ajustes…", () -> {
+        content.addView(Ui.header(this, "Carregando…", "Ajustes", null));
+        run(() -> {
             SettingsData d = new SettingsData();
             d.radios = client.radios();
             d.sntp = client.sntp();
+            try {
+                d.dev = client.deviceInfo();
+            } catch (ZteClient.SessionExpired e) {
+                throw e;
+            } catch (Exception e) {
+                d.dev = new HashMap<>();
+            }
             return d;
         }, d -> {
             if (currentTab != 3) return;
             content.removeAllViews();
+            String cap = (nz(d.dev.get("ModelName")) + " · " + nz(d.dev.get("SoftwareVer"))).trim();
+            content.addView(Ui.header(this, cap.equals("·") ? host() : cap, "Ajustes", null));
 
-            content.addView(Ui.section(this, "Rádios"));
-            for (ZteClient.Radio r : d.radios) {
-                LinearLayout cd = Ui.card(this);
-                cd.addView(Ui.title(this, r.band()));
-                cd.addView(Ui.row(this, "Canal", r.auto() ? "Automático (agora no " + r.cfg.get("Channel") + ")" : r.cfg.get("Channel")));
-                cd.addView(Ui.row(this, "Largura", r.cfg.get("BandWidth")));
-                cd.addView(Ui.row(this, "Padrão", r.cfg.get("Standard")));
-                cd.addView(Ui.row(this, "Potência", r.cfg.get("TxPower")));
-                Button e = Ui.button(this, "Mudar canal / largura", true);
-                e.setOnClickListener(v -> radioDialog(r));
-                cd.addView(e, Ui.full(this));
-                content.addView(cd);
+            // ---- rádios
+            LinearLayout grid = Ui.hbox(this);
+            grid.setGravity(Gravity.TOP);
+            boolean dfsWarn = false;
+            String dfsCh = null;
+            for (int i = 0; i < d.radios.size(); i++) {
+                ZteClient.Radio r = d.radios.get(i);
+                boolean dfs = !r.auto() && isDfs(r.band(), r.cfg.get("Channel"));
+                if (dfs) {
+                    dfsWarn = true;
+                    dfsCh = r.cfg.get("Channel");
+                }
+                if (i > 0) grid.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 10), 1));
+                grid.addView(radioCard(r, dfs), Ui.weighted(this, 0, 1, 0));
+            }
+            content.addView(grid);
+            if (dfsWarn) {
+                LinearLayout w = Ui.hbox(this);
+                w.setGravity(Gravity.TOP);
+                w.setBackground(Ui.round(this, Ui.TER_C, 20));
+                w.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+                w.addView(Ui.icon(this, R.drawable.ic_warning, Ui.ON_TER_C, 20));
+                TextView wt = Ui.text(this, "Canal " + dfsCh + " é DFS: se o mesh detectar radar, o 5 GHz cai por "
+                        + "alguns minutos, e alguns aparelhos não enxergam esse canal.", 13, Ui.ON_TER_C, 400);
+                wt.setPadding(Ui.dp(this, 10), 0, 0, 0);
+                w.addView(wt, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+                content.addView(w, Ui.lp(this, Ui.MATCH, Ui.WRAP, 10));
             }
 
-            content.addView(Ui.section(this, "Hora (NTP)"));
-            LinearLayout h = Ui.card(this);
-            h.addView(Ui.row(this, "Data e hora", nz(d.sntp.get("CurrentLocalTime")).replace('T', ' ')));
-            h.addView(Ui.row(this, "Sincronização (código)", nz(d.sntp.get("SynStatusCode"))));
+            // ---- hora
+            LinearLayout ntp = Ui.card(this, Ui.S1, 32, 18);
+            LinearLayout nh = Ui.hbox(this);
+            LinearLayout nt = Ui.vbox(this);
+            nt.addView(Ui.text(this, "Hora (NTP)", 13, Ui.ONV, 400));
+            String time = nz(d.sntp.get("CurrentLocalTime"));
+            String nice = time.length() >= 16 ? time.substring(11, 16) + " · " + time.substring(8, 10) + "/" + time.substring(5, 7) : time;
+            TextView tt = Ui.text(this, nice, 22, Ui.ON, 750);
+            tt.setPadding(0, Ui.dp(this, 4), 0, 0);
+            nt.addView(tt);
+            nh.addView(nt, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+            String code = d.sntp.get("SynStatusCode");
+            if (code != null) nh.addView(Ui.chip(this, "código " + code, Ui.TER_C, Ui.ON_TER_C));
+            ntp.addView(nh);
+            StringBuilder sb = new StringBuilder();
             for (int i = 1; i <= 5; i++) {
                 String v = d.sntp.get("NtpServer" + i);
-                if (v != null && !v.isEmpty()) h.addView(Ui.row(this, "Servidor " + i, v));
+                if (v != null && !v.isEmpty()) sb.append(sb.length() > 0 ? "\n" : "").append(v);
             }
-            h.addView(Ui.row(this, "Intervalo", nz(d.sntp.get("PollTimeInterval")) + " s"));
-            Button e = Ui.button(this, "Editar servidores", true);
-            e.setOnClickListener(v -> sntpDialog(d.sntp));
-            h.addView(e, Ui.full(this));
-            content.addView(h);
+            TextView servers = Ui.text(this, sb.length() == 0 ? "Nenhum servidor" : sb.toString(), 13.5f, Ui.ONV, 400);
+            servers.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 12));
+            ntp.addView(servers);
+            TextView edit = Ui.button(this, "Editar servidores", Ui.TONAL, 24, 0);
+            edit.setOnClickListener(v -> sntpDialog(d.sntp));
+            ntp.addView(edit, Ui.lp(this, Ui.MATCH, Ui.dp(this, 48), 0));
+            content.addView(ntp, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
 
-            content.addView(Ui.section(this, "Sistema"));
-            LinearLayout sys = Ui.card(this);
-            Button reboot = Ui.button(this, "Reiniciar o mesh", false);
-            reboot.setTextColor(Ui.BAD);
+            // ---- sistema
+            LinearLayout sys = Ui.hbox(this);
+            TextView reboot = Ui.button(this, "Reiniciar mesh", Ui.DANGER, 30, R.drawable.ic_power);
+            TextView logout = Ui.button(this, "Sair", Ui.OUTLINED, 18, R.drawable.ic_logout);
+            sys.addView(reboot, Ui.weighted(this, 60, 1.3f, 0));
+            sys.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 10), 1));
+            sys.addView(logout, Ui.weighted(this, 60, 1f, 0));
+            content.addView(sys, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
             reboot.setOnClickListener(v -> confirmReboot());
-            sys.addView(reboot, Ui.full(this));
-            Button logout = Ui.button(this, "Sair (apagar senha salva)", false);
             logout.setOnClickListener(v -> {
                 prefs.edit().remove("pass").apply();
                 final ZteClient cl = client;
@@ -744,17 +1143,59 @@ public class MainActivity extends Activity {
                 client = null;
                 buildLogin(null);
             });
-            sys.addView(logout, Ui.full(this));
-            sys.addView(Ui.space(this, 8));
-            sys.addView(Ui.text(this, "Mesh ZTE " + BuildConfig.VERSION_NAME, 12, Ui.MUTED));
-            content.addView(sys);
+            TextView ver = Ui.text(this, "Mesh ZTE " + BuildConfig.VERSION_NAME, 12, Ui.OUTLINE, 400);
+            ver.setGravity(Gravity.CENTER);
+            ver.setPadding(0, Ui.dp(this, 16), 0, 0);
+            content.addView(ver);
         });
     }
 
-    private void radioDialog(ZteClient.Radio r) {
-        LinearLayout box = Ui.vbox(this);
-        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        box.addView(Ui.text(this, "Largura de banda", 13, Ui.MUTED));
+    private View radioCard(ZteClient.Radio r, boolean dfs) {
+        LinearLayout c = Ui.card(this, Ui.S1, 32, 16);
+        c.addView(Ui.text(this, "Rádio " + r.band().replace("GHz", " GHz"), 13, Ui.ONV, 400));
+        TextView big = Ui.text(this, nz(r.cfg.get("Channel")), 44, dfs ? Ui.TER : Ui.PRI, 800);
+        big.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 4));
+        c.addView(big);
+        c.addView(Ui.oneLine(Ui.text(this, (r.auto() ? "automático" : "canal fixo") + " · " + nz(r.cfg.get("BandWidth")),
+                13, Ui.ONV, 400)));
+        LinearLayout seg = Ui.hbox(this);
+        seg.setPadding(0, Ui.dp(this, 12), 0, 0);
+        TextView auto = segButton("Auto", r.auto(), true);
+        TextView fixed = segButton("Fixo", !r.auto(), false);
+        seg.addView(auto, Ui.weighted(this, 40, 1, 0));
+        seg.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 2), 1));
+        seg.addView(fixed, Ui.weighted(this, 40, 1, 0));
+        c.addView(seg);
+        auto.setOnClickListener(v -> {
+            if (r.auto()) return;
+            show(dialog("Canal automático no " + r.band().replace("GHz", " GHz") + "?")
+                    .setMessage("O Wi-Fi dessa faixa pisca por alguns segundos enquanto o mesh escolhe o canal.")
+                    .setPositiveButton("Mudar", (dd, w) -> run(() -> {
+                        client.saveRadio(r, null, r.cfg.get("BandWidth"));
+                        return true;
+                    }, ok -> {
+                        toast("Canal automático ligado");
+                        showTab(3);
+                    }))
+                    .setNegativeButton("Cancelar", null));
+        });
+        fixed.setOnClickListener(v -> radioDialog(r, false));
+        c.setOnClickListener(v -> radioDialog(r, r.auto()));
+        return c;
+    }
+
+    private TextView segButton(String s, boolean selected, boolean left) {
+        TextView t = Ui.text(this, s, 13, selected ? Ui.ON_PRI : Ui.ON, selected ? 750 : 600);
+        t.setGravity(Gravity.CENTER);
+        float a = left ? 20 : 6, b = left ? 6 : 20;
+        Ui.bg(t, Ui.shape(this, selected ? Ui.PRI : Ui.S4, a, b, b, a), Ui.alpha(Ui.ON, .15f));
+        t.setClickable(true);
+        return t;
+    }
+
+    private void radioDialog(ZteClient.Radio r, boolean keepAuto) {
+        LinearLayout box = dialogBox();
+        box.addView(Ui.fieldLabel(this, "Largura de banda"));
         List<String> widths = new ArrayList<>(r.channelsByWidth.keySet());
         if (widths.isEmpty()) widths.add(r.cfg.get("BandWidth"));
         Spinner wsp = new Spinner(this);
@@ -762,12 +1203,12 @@ public class MainActivity extends Activity {
         int wi = widths.indexOf(r.cfg.get("BandWidth"));
         if (wi >= 0) wsp.setSelection(wi);
         box.addView(wsp);
-        box.addView(Ui.space(this, 12));
-        box.addView(Ui.text(this, "Canal", 13, Ui.MUTED));
+        box.addView(Ui.space(this, 14));
+        box.addView(Ui.fieldLabel(this, "Canal"));
         Spinner csp = new Spinner(this);
         box.addView(csp);
-        TextView note = Ui.text(this, "", 12, Ui.WARN);
-        note.setPadding(0, Ui.dp(this, 10), 0, 0);
+        TextView note = Ui.text(this, "", 12.5f, Ui.TER, 400);
+        note.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), 0, 0);
         box.addView(note);
 
         Runnable fill = () -> {
@@ -777,9 +1218,11 @@ public class MainActivity extends Activity {
             ch.add("Automático");
             if (list != null) ch.addAll(Arrays.asList(list.split(",")));
             csp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, ch));
-            if (!r.auto()) {
+            if (!r.auto() && !keepAuto) {
                 int ci = ch.indexOf(r.cfg.get("Channel"));
-                if (ci > 0) csp.setSelection(ci);
+                csp.setSelection(ci > 0 ? ci : (ch.size() > 1 ? 1 : 0));
+            } else if (!keepAuto && ch.size() > 1) {
+                csp.setSelection(1);
             }
         };
         fill.run();
@@ -791,20 +1234,20 @@ public class MainActivity extends Activity {
             @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
                 String c = (String) csp.getSelectedItem();
                 note.setText(isDfs(r.band(), c)
-                        ? "Canal DFS: o mesh precisa sair dele se detectar radar (a rede cai por alguns minutos) e alguns aparelhos não enxergam esse canal."
+                        ? "Canal DFS: o mesh precisa sair dele se detectar radar (a rede cai por alguns minutos) "
+                        + "e alguns aparelhos não enxergam esse canal."
                         : "");
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> p) { }
         });
 
-        new AlertDialog.Builder(this)
-                .setTitle("Rádio " + r.band())
+        show(dialog("Rádio " + r.band().replace("GHz", " GHz"))
                 .setView(box)
-                .setPositiveButton("Salvar", (d, w) -> {
+                .setPositiveButton("Salvar", (dd, w) -> {
                     String width = (String) wsp.getSelectedItem();
                     String c = (String) csp.getSelectedItem();
                     String channel = "Automático".equals(c) ? null : c;
-                    run("Salvando rádio…", () -> {
+                    run(() -> {
                         client.saveRadio(r, channel, width);
                         return true;
                     }, ok -> {
@@ -812,8 +1255,7 @@ public class MainActivity extends Activity {
                         showTab(3);
                     });
                 })
-                .setNegativeButton("Cancelar", null)
-                .show();
+                .setNegativeButton("Cancelar", null));
     }
 
     private static boolean isDfs(String band, String ch) {
@@ -827,34 +1269,32 @@ public class MainActivity extends Activity {
     }
 
     private void sntpDialog(Map<String, String> cur) {
-        LinearLayout box = Ui.vbox(this);
-        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
+        LinearLayout box = dialogBox();
         EditText[] f = new EditText[5];
         for (int i = 0; i < 5; i++) {
-            box.addView(Ui.text(this, "Servidor NTP " + (i + 1), 13, Ui.MUTED));
+            box.addView(Ui.fieldLabel(this, "Servidor " + (i + 1)));
             f[i] = Ui.input(this, i == 0 ? "a.ntp.br" : "", cur.get("NtpServer" + (i + 1)), false);
             box.addView(f[i]);
         }
-        box.addView(Ui.text(this, "Intervalo (segundos)", 13, Ui.MUTED));
+        box.addView(Ui.fieldLabel(this, "Intervalo (segundos)"));
         EditText interval = Ui.input(this, "3600", nz(cur.get("PollTimeInterval")).isEmpty() ? "3600" : cur.get("PollTimeInterval"), false);
         interval.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         box.addView(interval);
-        Button preset = Ui.button(this, "Preencher com NTP.br + Google", false);
+        TextView preset = Ui.button(this, "Usar NTP.br + Google", Ui.TONAL, 24, 0);
         preset.setOnClickListener(v -> {
             String[] p = {"200.160.0.8", "200.189.40.8", "time.google.com", "pool.ntp.org", ""};
             for (int i = 0; i < 5; i++) f[i].setText(p[i]);
         });
-        box.addView(preset, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 42)));
+        box.addView(preset, Ui.lp(this, Ui.MATCH, Ui.dp(this, 48), 0));
         ScrollView sv = new ScrollView(this);
         sv.addView(box);
-        new AlertDialog.Builder(this)
-                .setTitle("Servidores de hora")
+        show(dialog("Servidores de hora")
                 .setView(sv)
-                .setPositiveButton("Salvar", (d, w) -> {
+                .setPositiveButton("Salvar", (dd, w) -> {
                     String[] s = new String[5];
                     for (int i = 0; i < 5; i++) s[i] = f[i].getText().toString().trim();
                     String iv = interval.getText().toString().trim();
-                    run("Salvando hora…", () -> {
+                    run(() -> {
                         client.saveSntp(cur, s, iv.isEmpty() ? "3600" : iv);
                         return true;
                     }, ok -> {
@@ -862,25 +1302,24 @@ public class MainActivity extends Activity {
                         showTab(3);
                     });
                 })
-                .setNegativeButton("Cancelar", null)
-                .show();
+                .setNegativeButton("Cancelar", null));
     }
 
     private void confirmReboot() {
-        new AlertDialog.Builder(this)
-                .setTitle("Reiniciar o mesh?")
+        show(dialog("Reiniciar o mesh?")
                 .setMessage("A internet e o Wi-Fi da casa toda caem por uns 3 a 5 minutos.")
-                .setPositiveButton("Reiniciar", (d, w) -> {
-                    setBusy(true, "Pedindo para reiniciar…");
+                .setPositiveButton("Reiniciar", (dd, w) -> {
+                    setBusy(true);
+                    final ZteClient cl = client;
                     bg.execute(() -> {
                         String err = null;
                         try {
-                            if (!client.isLoggedIn()) client.login();
+                            if (!cl.isLoggedIn()) cl.login();
                             try {
-                                client.reboot();
+                                cl.reboot();
                             } catch (ZteClient.SessionExpired e) {
-                                client.login();
-                                client.reboot();
+                                cl.login();
+                                cl.reboot();
                             }
                         } catch (java.io.IOException e) {
                             err = null; // a conexão costuma cair no meio: normal ao reiniciar
@@ -889,17 +1328,22 @@ public class MainActivity extends Activity {
                         }
                         final String fe = err;
                         ui.post(() -> {
-                            setBusy(false, null);
+                            setBusy(false);
                             if (fe != null) error(fe);
                             else toast("Reiniciando. Volte em uns 5 minutos.");
                         });
                     });
                 })
-                .setNegativeButton("Cancelar", null)
-                .show();
+                .setNegativeButton("Cancelar", null));
     }
 
     // ================================================================= utilitários
+
+    private LinearLayout.LayoutParams gapLeft(int dp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP);
+        p.leftMargin = Ui.dp(this, dp);
+        return p;
+    }
 
     /** {"1":{...},"2":{...},"MGET_INST_NUM":2} -> lista na ordem. */
     private static List<JSONObject> instances(JSONObject o) {
@@ -922,7 +1366,7 @@ public class MainActivity extends Activity {
 
     private static String band(String accessType) {
         switch (accessType == null ? "" : accessType) {
-            case "0": return "Cabo";
+            case "0": return "cabo";
             case "1": return "2.4 GHz";
             case "2": return "5 GHz";
             case "4": return "6 GHz";
@@ -930,15 +1374,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static String nz(String s) { return s == null ? "" : s; }
-
-    private static String join(String a, String b) {
-        StringBuilder sb = new StringBuilder();
-        for (String s : new String[]{a, b}) {
-            if (s == null || s.isEmpty() || s.startsWith("0.0.0.0")) continue;
-            if (sb.length() > 0) sb.append(", ");
-            sb.append(s);
-        }
-        return sb.toString();
+    private static String initial(String s) {
+        if (s == null || s.isEmpty()) return "?";
+        char ch = s.charAt(0);
+        return Character.isLetterOrDigit(ch) ? String.valueOf(Character.toUpperCase(ch)) : "?";
     }
+
+    private static String nz(String s) { return s == null ? "" : s; }
 }
