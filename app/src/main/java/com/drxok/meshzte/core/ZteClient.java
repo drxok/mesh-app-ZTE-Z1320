@@ -227,6 +227,13 @@ public class ZteClient {
         String resp = rawPost("/?_type=loginData&_tag=login_entry", body, false);
         String errType = find(Pattern.compile("\"loginErrType\"\\s*:\\s*\"([^\"]*)\""), resp);
         String errMsg = find(Pattern.compile("\"loginErrMsg\"\\s*:\\s*\"([^\"]*)\""), resp);
+        if (errType != null && errType.contains("locked")) {
+            throw new ZteException("O mesh bloqueou o login por excesso de tentativas. "
+                    + "Espere uns 10 minutos sem tentar (ou reinicie o mesh) e tente uma vez só.");
+        }
+        if (errType != null && errType.contains("exceed_max_session")) {
+            throw new ZteException("exceed_max_session");
+        }
         if (errType != null && !errType.isEmpty()) {
             throw new ZteException("Login recusado (" + errType + ")"
                     + (errMsg != null && !errMsg.isEmpty() ? ": " + errMsg : "")
