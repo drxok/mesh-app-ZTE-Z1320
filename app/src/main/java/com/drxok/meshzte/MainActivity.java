@@ -457,23 +457,24 @@ public class MainActivity extends Activity {
                 String name = n.optString("DeviceName").replace("ZTE:", "");
                 String sp = n.optString("LinkSpeed");
                 String sub = n.optString("IpAddr") + (ctrl
-                        ? " · ponto principal"
+                        ? " · principal"
                         : " · " + ("ETH".equals(n.optString("AccessType")) ? "cabo" : "sem fio")
                         + (sp.isEmpty() || "0".equals(sp) ? "" : " " + sp + " Mbps"));
                 LinearLayout chans = Ui.hbox(this);
                 String c24 = n.optString("Channel0"), c5 = n.optString("Channel1"), c6 = n.optString("Channel2");
-                if (!c24.isEmpty() && !"0".equals(c24)) chans.addView(Ui.smallChip(this, "2.4 GHz · canal " + c24, Ui.S3, Ui.ON));
+                if (!c24.isEmpty() && !"0".equals(c24)) chans.addView(Ui.smallChip(this, "2.4G · " + c24, Ui.S3, Ui.ON));
                 if (!c5.isEmpty() && !"0".equals(c5)) {
                     boolean dfs = isDfs("5GHz", c5);
-                    chans.addView(Ui.smallChip(this, "5 GHz · canal " + c5 + (dfs ? " · DFS" : ""),
+                    chans.addView(Ui.smallChip(this, "5G · " + c5 + (dfs ? " DFS" : ""),
                             dfs ? Ui.TER_C : Ui.S3, dfs ? Ui.ON_TER_C : Ui.ON), gapLeft(6));
                 }
-                if (!c6.isEmpty() && !"0".equals(c6)) chans.addView(Ui.smallChip(this, "6 GHz · canal " + c6, Ui.S3, Ui.ON), gapLeft(6));
-                View trailing = null;
-                if (ctrl) trailing = Ui.chip(this, "principal", Ui.SEC_C, Ui.ON_SEC_C);
-                else if ("100".equals(sp) || "10".equals(sp)) trailing = Ui.chip(this, sp + " Mbps", Ui.TER_C, Ui.ON_TER_C);
-                rows.add(Ui.listRow(this, initial(name), ctrl, ctrl ? Ui.PRI : Ui.SEC_C, ctrl ? Ui.ON_PRI : Ui.ON_SEC_C,
-                        name, sub, trailing, chans.getChildCount() > 0 ? chans : null));
+                if (!c6.isEmpty() && !"0".equals(c6)) chans.addView(Ui.smallChip(this, "6G · " + c6, Ui.S3, Ui.ON), gapLeft(6));
+                View trailing = Ui.icon(this, R.drawable.ic_edit, Ui.ONV, 20);
+                LinearLayout row = Ui.listRow(this, initial(name), ctrl, ctrl ? Ui.PRI : Ui.SEC_C, ctrl ? Ui.ON_PRI : Ui.ON_SEC_C,
+                        name, sub, trailing, chans.getChildCount() > 0 ? chans : null);
+                final String nodeMac = n.optString("MacAddr");
+                row.setOnClickListener(v -> renameNode(name, nodeMac));
+                rows.add(row);
             }
             if (!rows.isEmpty()) content.addView(Ui.group(this, rows, Ui.S1));
 
@@ -726,6 +727,30 @@ public class MainActivity extends Activity {
     private static boolean rssiOk(JSONObject c) {
         String r = c.optString("Rssi");
         return !r.isEmpty() && !"0".equals(r) && !"0".equals(c.optString("AccessType"));
+    }
+
+    private void renameNode(String name, String mac) {
+        LinearLayout box = dialogBox();
+        box.addView(Ui.fieldLabel(this, "Nome do ponto do mesh"));
+        EditText e = Ui.input(this, "Ex.: Sala, Quarto, Cozinha", name, false);
+        box.addView(e);
+        TextView mt = Ui.text(this, mac, 12.5f, Ui.OUTLINE, 400);
+        mt.setPadding(Ui.dp(this, 16), 0, 0, 0);
+        box.addView(mt);
+        show(dialog("Renomear ponto do mesh")
+                .setView(box)
+                .setPositiveButton("Salvar", (dd, w) -> {
+                    String n = e.getText().toString().trim();
+                    if (n.isEmpty()) return;
+                    run(() -> {
+                        client.renameClient(mac, n);
+                        return true;
+                    }, ok -> {
+                        toast("Ponto renomeado");
+                        showTab(0);
+                    });
+                })
+                .setNegativeButton("Cancelar", null));
     }
 
     private void renameDialog(String name, String mac) {
