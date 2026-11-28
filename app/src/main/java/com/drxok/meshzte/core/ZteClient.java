@@ -61,12 +61,18 @@ public class ZteClient {
         c.setRequestProperty("X-Requested-With", "XMLHttpRequest");
         c.setRequestProperty("Referer", base + "/");
         c.setRequestProperty("Accept", "*/*");
+        c.setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9");
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) MeshZTE/1.0");
         return c;
     }
 
-    private static String read(HttpURLConnection c) throws IOException {
+    private volatile int lastCode = 0;
+    private volatile String lastLocation = null;
+
+    private String read(HttpURLConnection c) throws IOException {
         int code = c.getResponseCode();
+        lastCode = code;
+        lastLocation = c.getHeaderField("Location");
         InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
         if (in == null) return "";
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -80,6 +86,15 @@ public class ZteClient {
     private String rawGet(String pathQuery) throws IOException {
         String sep = pathQuery.contains("?") ? "&" : "?";
         HttpURLConnection c = open(pathQuery + sep + "_=" + System.currentTimeMillis());
+        try {
+            return read(c);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private String rawGetNoStamp(String pathQuery) throws IOException {
+        HttpURLConnection c = open(pathQuery);
         try {
             return read(c);
         } finally {
@@ -156,7 +171,11 @@ public class ZteClient {
     public synchronized void login() throws IOException, ZteException {
         if (user == null || pass == null) throw new ZteException("Informe usuário e senha");
         loggedIn = false;
-        String entry = rawGet("/?_type=loginData&_tag=login_entry");
+        // igual ao navegador: abre a página inicial antes do login
+        String home = rawGet("/");
+        String pk0 = find(PUBKEY, home);
+        if (pk0 != null) pubKey = pk0.replace("\\n", "").replaceAll("\\s", "");
+        String entry = rawGetNoStamp("/?_type=loginData&_tag=login_entry");
         String sess = find(Pattern.compile("\"sess_token\"\\s*:\\s*\"([^\"]*)\""), entry);
         String lock = find(Pattern.compile("\"lockingTime\"\\s*:\\s*(\\d+)"), entry);
         if (lock != null && !lock.equals("0")) {
@@ -179,8 +198,12 @@ public class ZteClient {
                     + (errMsg != null && !errMsg.isEmpty() ? ": " + errMsg : "")
                     + ". Confira usuário e senha.");
         }
-        if (!resp.contains("login_need_refresh")) {
-            throw new ZteException("Resposta inesperada no login");
+        if (!resp.contains("login_need_refresh") && !resp.contains("sess_token")) {
+            String r = resp.replaceAll("\\s+", " ").trim();
+            if (r.length() > 300) r = r.substring(0, 300) + "…";
+            throw new ZteException("Resposta inesperada no login (HTTP " + lastCode
+                    + (lastLocation != null ? " → " + lastLocation : "") + "):\n" + (r.isEmpty() ? "(vazia)" : r)
+                    + "\n\nSe o PC estiver logado na página do mesh, saia por lá e tente de novo.");
         }
         // carrega a página principal (pega a chave pública atual, se mudou)
         String main = rawGet("/");
