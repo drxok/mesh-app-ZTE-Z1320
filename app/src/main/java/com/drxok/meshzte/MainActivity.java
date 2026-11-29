@@ -67,6 +67,12 @@ public class MainActivity extends Activity {
     private String selectedMac = null;
     private List<ZteClient.Ssid> lastSsids;
     private boolean showDisabled = false;
+    private boolean channelScreen = false;
+    private ChannelData chData;
+    private ChannelAdvisor.Result lastScan;
+    private boolean scanDone;
+    private android.content.BroadcastReceiver scanReceiver;
+    private static final int REQ_LOCATION = 42;
 
     private static final String[] TAB_NAMES = {"Início", "Aparelhos", "Wi-Fi", "Ajustes"};
     private static final int[] TAB_ICONS = {R.drawable.ic_home, R.drawable.ic_devices, R.drawable.ic_wifi, R.drawable.ic_tune};
@@ -101,7 +107,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onRestart() {
         super.onRestart();
-        if (client != null && content != null) showTab(currentTab);
+        if (client != null && content != null) {
+            if (channelScreen) openChannelScan();
+            else showTab(currentTab);
+        }
     }
 
     @Override
@@ -364,6 +373,7 @@ public class MainActivity extends Activity {
     }
 
     private void showTab(int i) {
+        channelScreen = false;
         if (i != currentTab) selectedMac = null;
         currentTab = i;
         buildNav();
@@ -1133,6 +1143,9 @@ public class MainActivity extends Activity {
                 w.addView(wt, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
                 content.addView(w, Ui.lp(this, Ui.MATCH, Ui.WRAP, 10));
             }
+            TextView scanBtn = Ui.button(this, "Encontrar o melhor canal", Ui.TONAL, 24, R.drawable.ic_radar);
+            scanBtn.setOnClickListener(v -> openChannelScan());
+            content.addView(scanBtn, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 10));
 
             // ---- hora
             LinearLayout ntp = Ui.card(this, Ui.S1, 32, 18);
@@ -1369,6 +1382,280 @@ public class MainActivity extends Activity {
                     });
                 })
                 .setNegativeButton("Cancelar", null));
+    }
+
+    // ================================================================= MELHOR CANAL
+
+    static class ChannelData {
+        List<ZteClient.Radio> radios;
+        List<ZteClient.Ssid> ssids;
+        String nodes;
+    }
+
+    private View backHeader(String caption, String title) {
+        FrameLayout back = Ui.iconButton(this, R.drawable.ic_back, Ui.S2, Ui.ON, 52, 26, "Voltar");
+        back.setOnClickListener(v -> showTab(3));
+        LinearLayout h = Ui.header(this, caption, title, null);
+        h.addView(back, 0);
+        View sp = new View(this);
+        h.addView(sp, 1, new LinearLayout.LayoutParams(Ui.dp(this, 14), 1));
+        return h;
+    }
+
+    private void openChannelScan() {
+        channelScreen = true;
+        currentTab = 3;
+        buildNav();
+        content.removeAllViews();
+        scroll.scrollTo(0, 0);
+        content.addView(backHeader("Ajustes", "Melhor canal"));
+        content.addView(infoText("Lendo a configuração do mesh…"));
+        run(() -> {
+            ChannelData d = new ChannelData();
+            d.radios = client.radios();
+            d.ssids = client.ssids();
+            d.nodes = client.meshNodesJson();
+            return d;
+        }, d -> {
+            chData = d;
+            if (channelScreen) ensureLocationThenScan();
+        });
+    }
+
+    private TextView infoText(String s) {
+        TextView t = Ui.text(this, s, 14, Ui.ONV, 400);
+        t.setPadding(Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8));
+        return t;
+    }
+
+    private void channelMessage(String msg, String btnText, Runnable action) {
+        content.removeAllViews();
+        content.addView(backHeader("Ajustes", "Melhor canal"));
+        LinearLayout card = Ui.card(this, Ui.S1, 32, 20);
+        card.addView(Ui.badge(this, Ui.TER, R.drawable.ic_warning, Ui.TER_C, 56));
+        TextView t = Ui.text(this, msg, 15, Ui.ON, 500);
+        t.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        card.addView(t);
+        if (btnText != null) {
+            TextView b = Ui.button(this, btnText, Ui.FILLED, 26, 0);
+            b.setOnClickListener(v -> action.run());
+            card.addView(b, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 0));
+        }
+        TextView again = Ui.button(this, "Tentar de novo", Ui.OUTLINED, 26, 0);
+        again.setOnClickListener(v -> ensureLocationThenScan());
+        card.addView(again, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 10));
+        content.addView(card);
+    }
+
+    private void ensureLocationThenScan() {
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            channelMessage("Para ver as redes vizinhas, o Android exige a permissão de localização. "
+                            + "O app não usa nem guarda a sua localização.",
+                    "Dar permissão", () -> requestPermissions(new String[]{
+                            android.Manifest.permission.ACCESS_FINE_LOCATION,
+                            android.Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_LOCATION));
+            requestPermissions(new String[]{android.Manifest.permission.ACCESS_FINE_LOCATION,
+                    android.Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_LOCATION);
+            return;
+        }
+        android.location.LocationManager lm = (android.location.LocationManager) getSystemService(LOCATION_SERVICE);
+        boolean locOn;
+        if (android.os.Build.VERSION.SDK_INT >= 28) locOn = lm.isLocationEnabled();
+        else locOn = lm.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER)
+                || lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER);
+        if (!locOn) {
+            channelMessage("Ligue a localização do celular. Sem ela o Android esconde as redes vizinhas do app.",
+                    "Abrir configurações", () -> startActivity(new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)));
+            return;
+        }
+        android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+        if (wm == null || !wm.isWifiEnabled()) {
+            channelMessage("Ligue o Wi-Fi do celular para escanear as redes.", null, null);
+            return;
+        }
+        doScan(wm);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        if (code != REQ_LOCATION || !channelScreen) return;
+        boolean ok = false;
+        for (int r : results) if (r == android.content.pm.PackageManager.PERMISSION_GRANTED) ok = true;
+        if (ok) ensureLocationThenScan();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void doScan(android.net.wifi.WifiManager wm) {
+        content.removeAllViews();
+        content.addView(backHeader("Ajustes", "Melhor canal"));
+        content.addView(infoText("Escaneando as redes vizinhas… (leva uns segundos)"));
+        setBusy(true);
+        scanDone = false;
+        scanReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(android.content.Context c, Intent i) {
+                finishScan(wm);
+            }
+        };
+        android.content.IntentFilter f = new android.content.IntentFilter(
+                android.net.wifi.WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(scanReceiver, f, RECEIVER_EXPORTED);
+        else registerReceiver(scanReceiver, f);
+        boolean started = false;
+        try {
+            started = wm.startScan();
+        } catch (Exception ignored) { }
+        if (!started) {
+            ui.post(() -> finishScan(wm)); // limite do Android: usa o último escaneamento
+        } else {
+            ui.postDelayed(() -> finishScan(wm), 12000);
+        }
+    }
+
+    private void finishScan(android.net.wifi.WifiManager wm) {
+        if (scanDone) return;
+        scanDone = true;
+        setBusy(false);
+        try {
+            if (scanReceiver != null) unregisterReceiver(scanReceiver);
+        } catch (Exception ignored) { }
+        scanReceiver = null;
+        if (!channelScreen || chData == null) return;
+        List<android.net.wifi.ScanResult> results;
+        try {
+            results = wm.getScanResults();
+        } catch (SecurityException e) {
+            channelMessage("O Android bloqueou o escaneamento (permissão de localização).", null, null);
+            return;
+        }
+        if (results == null) results = new ArrayList<>();
+
+        java.util.Set<String> own = new java.util.HashSet<>();
+        for (ZteClient.Ssid s : chData.ssids) if (s.name() != null) own.add(s.name());
+        java.util.Set<String> prefixes = new java.util.HashSet<>();
+        try {
+            for (JSONObject n : instances(new JSONObject(chData.nodes).getJSONObject("apData"))) {
+                String m = n.optString("MacAddr").toLowerCase(Locale.US);
+                if (m.length() >= 11) prefixes.add(m.substring(0, 11));
+            }
+        } catch (Exception ignored) { }
+        String width5 = "80MHz";
+        for (ZteClient.Radio r : chData.radios) if ("5GHz".equals(r.band())) width5 = nz(r.cfg.get("BandWidth"));
+        lastScan = ChannelAdvisor.analyze(results, own, prefixes, width5);
+        renderChannels();
+    }
+
+    private ZteClient.Radio radio(String band) {
+        if (chData == null) return null;
+        for (ZteClient.Radio r : chData.radios) if (band.equals(r.band())) return r;
+        return null;
+    }
+
+    private int parseInt(String s) {
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private void renderChannels() {
+        ChannelAdvisor.Result res = lastScan;
+        content.removeAllViews();
+        content.addView(backHeader("Ajustes", "Melhor canal"));
+        ZteClient.Radio r24 = radio("2.4GHz"), r5 = radio("5GHz");
+
+        // ---- recomendação
+        LinearLayout hero = Ui.card(this, Ui.PRI_C, 36, 20);
+        TextView cap = Ui.text(this, "RECOMENDADO PARA O Z1320", 13, Ui.alpha(Ui.ON_PRI_C, .85f), 650);
+        cap.setLetterSpacing(0.05f);
+        hero.addView(cap);
+        if (r24 != null) hero.addView(recoRow(r24, res.best24, ""));
+        if (r5 != null) hero.addView(recoRow(r5, res.best5,
+                res.block5.isEmpty() ? "sem DFS" : "bloco " + res.block5 + ", sem DFS"));
+        content.addView(hero, Ui.lp(this, Ui.MATCH, Ui.WRAP, 0));
+
+        TextView info = infoText(res.neighbors24 + " redes vizinhas no 2.4 GHz · " + res.neighbors5 + " no 5 GHz"
+                + (res.ignoredOwn > 0 ? " · " + res.ignoredOwn + " sinais do seu mesh ignorados" : ""));
+        content.addView(info);
+
+        // ---- gráficos
+        content.addView(chartCard("2.4 GHz", res.score24, res.best24, r24 == null ? -1 : parseInt(nz(r24.cfg.get("Channel"))), false));
+        Map<Integer, Double> s5 = new LinkedHashMap<>();
+        java.util.Set<String> allowed = new java.util.HashSet<>();
+        if (r5 != null) {
+            String l = r5.channelsByWidth.get("20MHz");
+            if (l != null) allowed.addAll(Arrays.asList(l.split(",")));
+        }
+        for (Map.Entry<Integer, Double> e : res.score5.entrySet()) {
+            if (allowed.isEmpty() || allowed.contains(String.valueOf(e.getKey()))) s5.put(e.getKey(), e.getValue());
+        }
+        View c5 = chartCard("5 GHz", s5, res.best5, r5 == null ? -1 : parseInt(nz(r5.cfg.get("Channel"))), true);
+        content.addView(c5, Ui.lp(this, Ui.MATCH, Ui.WRAP, 10));
+
+        LinearLayout legend = Ui.hbox(this);
+        legend.setPadding(Ui.dp(this, 6), Ui.dp(this, 12), 0, 0);
+        legend.addView(Ui.smallChip(this, "recomendado", Ui.PRI, Ui.ON_PRI));
+        TextView cur = Ui.oneLine(Ui.text(this, "contorno = canal atual", 12, Ui.ONV, 500));
+        legend.addView(cur, gapLeft(10));
+        legend.addView(Ui.smallChip(this, "DFS", Ui.alpha(Ui.TER, .55f), Ui.ON), gapLeft(10));
+        content.addView(legend);
+
+        TextView again = Ui.button(this, "Escanear de novo", Ui.OUTLINED, 24, R.drawable.ic_refresh);
+        again.setOnClickListener(v -> ensureLocationThenScan());
+        content.addView(again, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 14));
+        TextView note = Ui.text(this, "A medição vale para onde o celular está: faça o teste perto do Z1320. "
+                + "Barra mais alta = canal mais ocupado. O Android permite só 4 escaneamentos a cada 2 minutos; "
+                + "acima disso o app mostra o último resultado. Os pontos H196A escolhem o canal sozinhos.", 12.5f, Ui.OUTLINE, 400);
+        note.setPadding(Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6), 0);
+        content.addView(note);
+    }
+
+    private View recoRow(ZteClient.Radio r, int best, String extra) {
+        LinearLayout row = Ui.hbox(this);
+        row.setPadding(0, Ui.dp(this, 14), 0, 0);
+        LinearLayout tx = Ui.vbox(this);
+        tx.addView(Ui.text(this, r.band().replace("GHz", " GHz"), 13, Ui.alpha(Ui.ON_PRI_C, .85f), 500));
+        TextView big = Ui.text(this, "Canal " + best, 28, Ui.ON_PRI_C, 800);
+        big.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 2));
+        tx.addView(big);
+        String now = r.auto() ? "agora: automático (" + nz(r.cfg.get("Channel")) + ")" : "agora: canal " + nz(r.cfg.get("Channel"));
+        tx.addView(Ui.text(this, now + (extra.isEmpty() ? "" : " · " + extra), 12.5f, Ui.alpha(Ui.ON_PRI_C, .85f), 400));
+        row.addView(tx, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+        boolean same = !r.auto() && String.valueOf(best).equals(r.cfg.get("Channel"));
+        if (same) {
+            row.addView(Ui.chip(this, "já está", Ui.PRI, Ui.ON_PRI));
+        } else {
+            TextView apply = Ui.button(this, "Aplicar", Ui.ON_HERO, 22, 0);
+            apply.setOnClickListener(v -> show(dialog("Usar o canal " + best + " no " + r.band().replace("GHz", " GHz") + "?")
+                    .setMessage("O Wi-Fi dessa faixa pisca por alguns segundos. A largura continua "
+                            + nz(r.cfg.get("BandWidth")) + ".")
+                    .setPositiveButton("Aplicar", (dd, w) -> run(() -> {
+                        client.saveRadio(r, String.valueOf(best), r.cfg.get("BandWidth"));
+                        return client.radios();
+                    }, radios -> {
+                        chData.radios = radios;
+                        toast("Canal " + best + " aplicado");
+                        renderChannels();
+                    }))
+                    .setNegativeButton("Cancelar", null)));
+            row.addView(apply, new LinearLayout.LayoutParams(Ui.WRAP, Ui.dp(this, 44)));
+        }
+        return row;
+    }
+
+    private View chartCard(String title, Map<Integer, Double> data, int best, int current, boolean dfs) {
+        LinearLayout c = Ui.card(this, Ui.S1, 32, 16);
+        c.addView(Ui.text(this, title, 16, Ui.ON, 700));
+        BarChart chart = new BarChart(this);
+        chart.setData(data, best, current, dfs);
+        c.addView(chart, Ui.lp(this, Ui.MATCH, Ui.dp(this, 140), 12));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP);
+        p.topMargin = Ui.dp(this, 6);
+        c.setLayoutParams(p);
+        return c;
     }
 
     // ================================================================= utilitários
