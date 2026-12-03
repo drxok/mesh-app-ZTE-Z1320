@@ -77,6 +77,32 @@ public class MainActivity extends Activity {
     private static final String[] TAB_NAMES = {"Início", "Aparelhos", "Wi-Fi", "Ajustes"};
     private static final int[] TAB_ICONS = {R.drawable.ic_home, R.drawable.ic_devices, R.drawable.ic_wifi, R.drawable.ic_tune};
 
+    static volatile boolean foreground = false;
+    private int consumoDias = 7;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        foreground = true;
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        handleIntent(i);
+    }
+
+    /** Notificação de aparelho novo: abre a lista com ele selecionado. */
+    private void handleIntent(Intent i) {
+        if (i == null || client == null || content == null) return;
+        String mac = i.getStringExtra("open_mac");
+        if (mac == null) return;
+        i.removeExtra("open_mac");
+        currentTab = 1;
+        showTab(1);
+        selectedMac = mac.toLowerCase(Locale.US);
+    }
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -88,7 +114,8 @@ public class MainActivity extends Activity {
             client = new ZteClient(prefs.getString("host", "192.168.1.1"));
             client.setCredentials(prefs.getString("user", ""), prefs.getString("pass", ""));
             buildMain();
-            showTab(0);
+            if (getIntent() != null && getIntent().getStringExtra("open_mac") != null) handleIntent(getIntent());
+            else showTab(0);
         } else {
             buildLogin(null);
         }
@@ -97,6 +124,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
+        foreground = false;
         // sai da sessão ao fechar/minimizar: o mesh aceita poucas sessões ao mesmo tempo
         final ZteClient cl = client;
         if (cl != null && cl.isLoggedIn() && !isChangingConfigurations()) {
@@ -415,6 +443,7 @@ public class MainActivity extends Activity {
             return d;
         }, d -> {
             if (currentTab != 0) return;
+            Monitor.process(getApplicationContext(), d.wan, d.clients, d.nodes, false);
             content.removeAllViews();
             content.addView(Ui.header(this, "Mesh ZTE · " + host(), greeting(), refreshButton()));
 
@@ -505,7 +534,129 @@ public class MainActivity extends Activity {
             devs.setOnClickListener(v -> showTab(1));
             grid.addView(devs, Ui.weighted(this, 0, 1, 0));
             content.addView(grid);
+
+            // ---- onde estou conectado
+            View me = whereAmI(d.clients, d.nodes);
+            if (me != null) content.addView(me);
+
+            // ---- consumo
+            content.addView(consumoCard());
         });
+    }
+
+    /** IPv4 do celular no Wi-Fi (sem permissão especial). */
+    private static String myIp() {
+        try {
+            for (java.net.NetworkInterface ni : Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String n = ni.getName();
+                if (!n.startsWith("wlan") && !n.startsWith("eth")) continue;
+                for (java.net.InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof java.net.Inet4Address) return a.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private View whereAmI(String clientsJson, String nodesJson) {
+        String ip = myIp();
+        if (ip == null) return null;
+        JSONObject me = null;
+        Map<String, String> nodeNames = new HashMap<>();
+        try {
+            for (JSONObject n : instances(new JSONObject(nodesJson).getJSONObject("apData"))) {
+                nodeNames.put(n.optString("instID"), n.optString("DeviceName").replace("ZTE:", ""));
+            }
+            for (JSONObject c : instances(new JSONObject(clientsJson).getJSONObject("clientsData"))) {
+                if (ip.equals(c.optString("IpAddr"))) me = c;
+            }
+        } catch (Exception ignored) { }
+        LinearLayout card = Ui.card(this, Ui.S2, 28, 16);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP);
+        lp.topMargin = Ui.dp(this, 10);
+        card.setLayoutParams(lp);
+        card.addView(Ui.text(this, "Seu celular está em", 13, Ui.ONV, 400));
+        if (me == null) {
+            TextView t = Ui.text(this, "Outra rede (" + ip + ")", 20, Ui.ON, 750);
+            t.setPadding(0, Ui.dp(this, 6), 0, 0);
+            card.addView(t);
+            return card;
+        }
+        String node = nodeNames.get(me.optString("parent"));
+        TextView t = Ui.oneLine(Ui.text(this, node != null ? node : me.optString("parent"), 24, Ui.ON, 750));
+        t.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+        card.addView(t);
+        LinearLayout chips = Ui.hbox(this);
+        chips.addView(Ui.smallChip(this, band(me.optString("AccessType")), Ui.S3, Ui.ON));
+        if (rssiOk(me)) {
+            int rc = Ui.rssiColor(me.optString("Rssi"));
+            chips.addView(Ui.smallChip(this, "sinal " + me.optString("Rssi") + " dBm", Ui.S3, rc), gapLeft(6));
+        }
+        try {
+            android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            int ls = wm != null ? wm.getConnectionInfo().getLinkSpeed() : -1;
+            if (ls > 0) chips.addView(Ui.smallChip(this, "link " + ls + " Mbps", Ui.S3, Ui.ON), gapLeft(6));
+        } catch (Exception ignored) { }
+        card.addView(chips);
+        return card;
+    }
+
+    private View consumoCard() {
+        LinearLayout card = Ui.card(this, Ui.S1, 32, 16);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP);
+        lp.topMargin = Ui.dp(this, 10);
+        card.setLayoutParams(lp);
+        LinearLayout head = Ui.hbox(this);
+        head.addView(Ui.text(this, "Consumo da internet", 16, Ui.ON, 700), new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+        for (int dd : new int[]{7, 30}) {
+            TextView chip = Ui.filterChip(this, dd + " dias", consumoDias == dd);
+            chip.setOnClickListener(v -> {
+                consumoDias = dd;
+                int idx = content.indexOfChild(card);
+                content.removeView(card);
+                content.addView(consumoCard(), idx);
+            });
+            head.addView(chip);
+        }
+        card.addView(head);
+        LinkedHashMap<String, long[]> days = Store.lastDays(this, consumoDias);
+        long tot = 0, today = 0;
+        List<String> labels = new ArrayList<>();
+        List<long[]> vals = new ArrayList<>();
+        int i = 0;
+        for (Map.Entry<String, long[]> e : days.entrySet()) {
+            labels.add(e.getKey().substring(8));
+            vals.add(e.getValue());
+            tot += e.getValue()[0] + e.getValue()[1];
+            if (++i == days.size()) today = e.getValue()[0] + e.getValue()[1];
+        }
+        LinearLayout nums = Ui.hbox(this);
+        nums.setPadding(0, Ui.dp(this, 12), 0, 0);
+        LinearLayout a = Ui.vbox(this);
+        a.addView(Ui.text(this, "Hoje", 12.5f, Ui.ONV, 400));
+        TextView ta = Ui.text(this, Ui.bytes(String.valueOf(today)), 22, Ui.TER, 750);
+        ta.setPadding(0, Ui.dp(this, 4), 0, 0);
+        a.addView(ta);
+        nums.addView(a, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+        LinearLayout b = Ui.vbox(this);
+        b.addView(Ui.text(this, "Últimos " + consumoDias + " dias", 12.5f, Ui.ONV, 400));
+        TextView tb = Ui.text(this, Ui.bytes(String.valueOf(tot)), 22, Ui.PRI, 750);
+        tb.setPadding(0, Ui.dp(this, 4), 0, 0);
+        b.addView(tb);
+        nums.addView(b, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+        card.addView(nums);
+        DailyChart chart = new DailyChart(this);
+        chart.setData(labels, vals);
+        card.addView(chart, Ui.lp(this, Ui.MATCH, Ui.dp(this, 120), 12));
+        String note = Monitor.enabled(this)
+                ? "Barra cheia = download, parte clara = upload. Medido pelo cabo de internet do Z1320."
+                : "O consumo só é anotado quando o app abre. Ligue \"Monitorar em segundo plano\" em Ajustes para medir o dia todo.";
+        TextView nt = Ui.text(this, note, 12, Ui.OUTLINE, 400);
+        nt.setPadding(0, Ui.dp(this, 10), 0, 0);
+        card.addView(nt);
+        return card;
     }
 
     private View mini(String label, String big, String small, int smallColor) {
@@ -554,6 +705,7 @@ public class MainActivity extends Activity {
             return d;
         }, d -> {
             lastClients = d;
+            Monitor.process(getApplicationContext(), null, d.clients, d.nodes, false);
             if (currentTab == 1) renderClients();
         });
     }
@@ -972,18 +1124,13 @@ public class MainActivity extends Activity {
         LinearLayout btns = Ui.hbox(this);
         btns.setPadding(0, Ui.dp(this, 10), 0, 0);
         TextView edit = Ui.button(this, "Editar", Ui.ON_HERO, 26, 0);
-        TextView share = Ui.button(this, "Compartilhar", Ui.HERO_OUTLINE, 16, R.drawable.ic_share);
+        TextView share = Ui.button(this, "QR code", Ui.HERO_OUTLINE, 16, R.drawable.ic_qr);
         btns.addView(edit, Ui.weighted(this, 52, 1, 0));
         btns.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
         btns.addView(share, Ui.weighted(this, 52, 1, 0));
         hero.addView(btns);
         edit.setOnClickListener(v -> run(() -> client.wifiPassword(first), p -> editGroup(group, p)));
-        share.setOnClickListener(v -> run(() -> client.wifiPassword(first), p -> {
-            Intent i = new Intent(Intent.ACTION_SEND);
-            i.setType("text/plain");
-            i.putExtra(Intent.EXTRA_TEXT, "Wi-Fi: " + first.name() + "\nSenha: " + p);
-            startActivity(Intent.createChooser(i, "Compartilhar Wi-Fi"));
-        }));
+        share.setOnClickListener(v -> run(() -> client.wifiPassword(first), p -> showQr(first.name(), p, first.hidden())));
         return hero;
     }
 
@@ -1048,6 +1195,35 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancelar", null));
     }
 
+    private void showQr(String ssid, String pass, boolean hidden) {
+        LinearLayout box = dialogBox();
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        android.widget.ImageView iv = new android.widget.ImageView(this);
+        try {
+            iv.setImageBitmap(Qr.bitmap(Qr.wifiPayload(ssid, pass, hidden), 720));
+        } catch (Exception e) {
+            error("Não consegui gerar o QR: " + e.getMessage());
+            return;
+        }
+        iv.setBackground(Ui.round(this, Color.WHITE, 20));
+        int pad = Ui.dp(this, 10);
+        iv.setPadding(pad, pad, pad, pad);
+        box.addView(iv, new LinearLayout.LayoutParams(Ui.dp(this, 250), Ui.dp(this, 250)));
+        TextView t = Ui.text(this, "Aponte a câmera do outro celular para entrar em \"" + ssid + "\"", 13.5f, Ui.ONV, 400);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, Ui.dp(this, 12), 0, 0);
+        box.addView(t);
+        show(dialog(ssid)
+                .setView(box)
+                .setPositiveButton("Fechar", null)
+                .setNeutralButton("Compartilhar texto", (dd, w) -> {
+                    Intent i = new Intent(Intent.ACTION_SEND);
+                    i.setType("text/plain");
+                    i.putExtra(Intent.EXTRA_TEXT, "Wi-Fi: " + ssid + "\nSenha: " + pass);
+                    startActivity(Intent.createChooser(i, "Compartilhar Wi-Fi"));
+                }));
+    }
+
     private void editSsid(ZteClient.Ssid s, String currentPw, String suggestedName, boolean enable) {
         if (!s.editable()) {
             error("Essa rede usa um modo de segurança que o app ainda não edita. Use a página web.");
@@ -1080,6 +1256,8 @@ public class MainActivity extends Activity {
                         loadWifiAgain();
                     });
                 })
+                .setNeutralButton(s.enabled() && validPw(currentPw) ? "QR code" : null,
+                        s.enabled() && validPw(currentPw) ? (dd, w) -> showQr(s.name(), currentPw, s.hidden()) : null)
                 .setNegativeButton("Cancelar", null));
     }
 
@@ -1174,6 +1352,46 @@ public class MainActivity extends Activity {
             ntp.addView(edit, Ui.lp(this, Ui.MATCH, Ui.dp(this, 48), 0));
             content.addView(ntp, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
 
+            // ---- segundo plano
+            content.addView(Ui.sectionTitle(this, "Segundo plano", null));
+            List<View> bgRows = new ArrayList<>();
+            boolean monOn = Monitor.enabled(this);
+            FrameLayout t1 = Ui.toggle(this, monOn);
+            LinearLayout r1 = Ui.listRow(this, null, false, 0, 0, "Monitorar em segundo plano",
+                    "Atualiza o widget e o consumo · só no Wi-Fi", t1);
+            r1.setOnClickListener(v -> setMonitor(!monOn));
+            bgRows.add(r1);
+            if (monOn) {
+                boolean al = Monitor.alertsOn(this);
+                FrameLayout t2 = Ui.toggle(this, al);
+                LinearLayout r2 = Ui.listRow(this, null, false, 0, 0, "Avisar aparelho novo",
+                        "Notificação quando um desconhecido entra no Wi-Fi", t2);
+                r2.setOnClickListener(v -> {
+                    prefs.edit().putBoolean("mon_alerts", !al).apply();
+                    if (!al) askNotificationPermission();
+                    showTab(3);
+                });
+                bgRows.add(r2);
+                LinearLayout r3 = Ui.hbox(this);
+                r3.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+                r3.addView(Ui.text(this, "Checar a cada", 16, Ui.ON, 650), new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+                int cur = Monitor.intervalMin(this);
+                for (int m : new int[]{15, 30, 60}) {
+                    TextView chip = Ui.filterChip(this, m + " min", cur == m);
+                    chip.setOnClickListener(v -> {
+                        prefs.edit().putInt("mon_min", m).apply();
+                        Monitor.schedule(this);
+                        showTab(3);
+                    });
+                    r3.addView(chip);
+                }
+                bgRows.add(r3);
+            }
+            content.addView(Ui.group(this, bgRows, Ui.S1));
+            TextView wh = Ui.text(this, "Widget: segure o dedo na tela inicial → Widgets → Mesh ZTE.", 12.5f, Ui.OUTLINE, 400);
+            wh.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), 0, Ui.dp(this, 4));
+            content.addView(wh);
+
             // ---- sistema
             LinearLayout sys = Ui.hbox(this);
             TextView reboot = Ui.button(this, "Reiniciar mesh", Ui.DANGER, 30, R.drawable.ic_power);
@@ -1184,7 +1402,8 @@ public class MainActivity extends Activity {
             content.addView(sys, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
             reboot.setOnClickListener(v -> confirmReboot());
             logout.setOnClickListener(v -> {
-                prefs.edit().remove("pass").apply();
+                prefs.edit().remove("pass").putBoolean("mon_on", false).apply();
+                Monitor.schedule(this);
                 final ZteClient cl = client;
                 if (cl != null) bg.execute(cl::logout);
                 client = null;
@@ -1382,6 +1601,29 @@ public class MainActivity extends Activity {
                     });
                 })
                 .setNegativeButton("Cancelar", null));
+    }
+
+    private void setMonitor(boolean on) {
+        if (on && prefs.getString("pass", null) == null) {
+            error("Para checar em segundo plano, o app precisa da senha salva. Saia e entre de novo marcando \"Lembrar neste celular\".");
+            return;
+        }
+        prefs.edit().putBoolean("mon_on", on).apply();
+        Monitor.schedule(this);
+        if (on) {
+            Monitor.createChannel(this);
+            if (Monitor.alertsOn(this)) askNotificationPermission();
+            toast("Monitoramento ligado");
+        }
+        showTab(3);
+    }
+
+    private void askNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 43);
+        }
     }
 
     // ================================================================= MELHOR CANAL

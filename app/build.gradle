@@ -10,8 +10,8 @@ android {
         applicationId 'com.drxok.meshzte'
         minSdk 26
         targetSdk 34
-        versionCode 8
-        versionName '2.3'
+        versionCode 9
+        versionName '2.4'
     }
 
     buildFeatures {
@@ -39,4 +39,8 @@ android {
             signingConfig signingConfigs.fixa
         }
     }
+}
+
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
 }
