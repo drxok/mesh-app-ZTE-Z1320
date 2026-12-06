@@ -74,6 +74,7 @@ public class Monitor extends JobService {
     public boolean onStartJob(JobParameters params) {
         final Context ctx = getApplicationContext();
         if (MainActivity.foreground) return false; // o app aberto já atualiza tudo
+        if (!enabled(ctx)) return false;
         new Thread(() -> {
             try {
                 runCheck(ctx);

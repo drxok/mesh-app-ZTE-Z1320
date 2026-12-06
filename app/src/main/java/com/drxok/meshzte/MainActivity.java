@@ -103,8 +103,61 @@ public class MainActivity extends Activity {
         selectedMac = mac.toLowerCase(Locale.US);
     }
 
+    /** Guarda o erro se o app fechar sozinho, para mostrar na próxima abertura. */
+    private void installCrashCatcher() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        final java.io.File f = new java.io.File(getFilesDir(), "ultimo_erro.txt");
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try (java.io.PrintWriter pw = new java.io.PrintWriter(new java.io.FileWriter(f))) {
+                pw.println("Mesh ZTE " + BuildConfig.VERSION_NAME + " · Android " + android.os.Build.VERSION.RELEASE
+                        + " · " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
+                e.printStackTrace(pw);
+            } catch (Exception ignored) { }
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+    }
+
+    private void showLastCrash() {
+        java.io.File f = new java.io.File(getFilesDir(), "ultimo_erro.txt");
+        if (!f.exists()) return;
+        String txt;
+        try {
+            byte[] b = new byte[(int) Math.min(f.length(), 8000)];
+            try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+                int n = in.read(b);
+                txt = new String(b, 0, Math.max(0, n), java.nio.charset.StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            txt = e.toString();
+        }
+        f.delete();
+        stackDialog("O app fechou da última vez", txt);
+    }
+
+    private void stackDialog(String title, String txt) {
+        TextView t = Ui.text(this, txt, 11, Ui.ONV, 400);
+        t.setTextIsSelectable(true);
+        t.setPadding(Ui.dp(this, 22), Ui.dp(this, 8), Ui.dp(this, 22), 0);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(t);
+        show(dialog(title)
+                .setView(sv)
+                .setPositiveButton("Copiar erro", (dd, w) -> {
+                    copy("erro", txt);
+                    toast("Erro copiado. Cole na conversa com o Claude.");
+                })
+                .setNegativeButton("Fechar", null));
+    }
+
+    private static String stack(Throwable e) {
+        java.io.StringWriter sw = new java.io.StringWriter();
+        e.printStackTrace(new java.io.PrintWriter(sw));
+        return sw.toString();
+    }
+
     @Override
     protected void onCreate(Bundle b) {
+        installCrashCatcher();
         super.onCreate(b);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().setStatusBarColor(Ui.BG);
@@ -116,6 +169,7 @@ public class MainActivity extends Activity {
             buildMain();
             if (getIntent() != null && getIntent().getStringExtra("open_mac") != null) handleIntent(getIntent());
             else showTab(0);
+            showLastCrash();
         } else {
             buildLogin(null);
         }
@@ -1604,6 +1658,15 @@ public class MainActivity extends Activity {
     }
 
     private void setMonitor(boolean on) {
+        try {
+            setMonitorInner(on);
+        } catch (Throwable e) {
+            prefs.edit().putBoolean("mon_on", false).apply();
+            stackDialog("Não consegui ligar o monitoramento", stack(e));
+        }
+    }
+
+    private void setMonitorInner(boolean on) {
         if (on && prefs.getString("pass", null) == null) {
             error("Para checar em segundo plano, o app precisa da senha salva. Saia e entre de novo marcando \"Lembrar neste celular\".");
             return;
