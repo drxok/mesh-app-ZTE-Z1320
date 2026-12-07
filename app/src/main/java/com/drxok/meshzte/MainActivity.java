@@ -1791,32 +1791,84 @@ public class MainActivity extends Activity {
         if (ok) ensureLocationThenScan();
     }
 
+    // vários escaneamentos somados: cada rede (BSSID) fica com a média do sinal
+    private final Map<String, android.net.wifi.ScanResult> scanAcc = new LinkedHashMap<>();
+    private final Map<String, int[]> scanLevels = new HashMap<>();
+    private int scanRound = 0;
+    private static final int SCAN_ROUNDS = 3;
+    private TextView scanStatus;
+
     @SuppressWarnings("deprecation")
     private void doScan(android.net.wifi.WifiManager wm) {
         content.removeAllViews();
         content.addView(backHeader("Ajustes", "Melhor canal"));
-        content.addView(infoText("Escaneando as redes vizinhas… (leva uns segundos)"));
+        scanStatus = infoText("Escaneando as redes vizinhas… 1 de " + SCAN_ROUNDS);
+        content.addView(scanStatus);
+        content.addView(infoText("Fique parado perto do Z1320. São " + SCAN_ROUNDS
+                + " leituras seguidas para a média ficar mais certa (uns 30 segundos)."));
         setBusy(true);
         scanDone = false;
+        scanRound = 0;
+        scanAcc.clear();
+        scanLevels.clear();
         scanReceiver = new android.content.BroadcastReceiver() {
             @Override
             public void onReceive(android.content.Context c, Intent i) {
-                finishScan(wm);
+                collectRound(wm);
             }
         };
         android.content.IntentFilter f = new android.content.IntentFilter(
                 android.net.wifi.WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
         if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(scanReceiver, f, RECEIVER_EXPORTED);
         else registerReceiver(scanReceiver, f);
+        startRound(wm);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void startRound(android.net.wifi.WifiManager wm) {
+        if (scanDone) return;
         boolean started = false;
         try {
             started = wm.startScan();
         } catch (Exception ignored) { }
+        final int round = scanRound;
         if (!started) {
-            ui.post(() -> finishScan(wm)); // limite do Android: usa o último escaneamento
+            // limite do Android: usa o que o celular já tem e encerra
+            ui.post(() -> collectRound(wm, true));
         } else {
-            ui.postDelayed(() -> finishScan(wm), 12000);
+            ui.postDelayed(() -> { if (scanRound == round) collectRound(wm, true); }, 12000);
         }
+    }
+
+    private void collectRound(android.net.wifi.WifiManager wm) {
+        collectRound(wm, false);
+    }
+
+    private void collectRound(android.net.wifi.WifiManager wm, boolean last) {
+        if (scanDone) return;
+        try {
+            for (android.net.wifi.ScanResult r : wm.getScanResults()) {
+                String k = r.BSSID == null ? r.SSID + r.frequency : r.BSSID;
+                int[] lv = scanLevels.get(k);
+                if (lv == null) {
+                    scanLevels.put(k, new int[]{r.level, 1});
+                    scanAcc.put(k, r);
+                } else {
+                    lv[0] += r.level;
+                    lv[1]++;
+                }
+            }
+        } catch (SecurityException e) {
+            finishScan(wm);
+            return;
+        }
+        scanRound++;
+        if (last || scanRound >= SCAN_ROUNDS) {
+            finishScan(wm);
+            return;
+        }
+        if (scanStatus != null) scanStatus.setText("Escaneando as redes vizinhas… " + (scanRound + 1) + " de " + SCAN_ROUNDS);
+        ui.postDelayed(() -> startRound(wm), 6000);
     }
 
     private void finishScan(android.net.wifi.WifiManager wm) {
@@ -1828,28 +1880,56 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
         scanReceiver = null;
         if (!channelScreen || chData == null) return;
-        List<android.net.wifi.ScanResult> results;
-        try {
-            results = wm.getScanResults();
-        } catch (SecurityException e) {
-            channelMessage("O Android bloqueou o escaneamento (permissão de localização).", null, null);
-            return;
+        List<android.net.wifi.ScanResult> results = new ArrayList<>();
+        for (Map.Entry<String, android.net.wifi.ScanResult> e : scanAcc.entrySet()) {
+            android.net.wifi.ScanResult r = e.getValue();
+            int[] lv = scanLevels.get(e.getKey());
+            if (lv != null && lv[1] > 0) r.level = lv[0] / lv[1];
+            results.add(r);
         }
-        if (results == null) results = new ArrayList<>();
+        if (results.isEmpty()) {
+            try {
+                results = wm.getScanResults();
+            } catch (SecurityException ex) {
+                channelMessage("O Android bloqueou o escaneamento (permissão de localização).", null, null);
+                return;
+            }
+            if (results == null) results = new ArrayList<>();
+        }
 
         java.util.Set<String> own = new java.util.HashSet<>();
         for (ZteClient.Ssid s : chData.ssids) if (s.name() != null) own.add(s.name());
-        java.util.Set<String> prefixes = new java.util.HashSet<>();
+        java.util.Set<String> ctrl = new java.util.HashSet<>(), sats = new java.util.HashSet<>();
         try {
             for (JSONObject n : instances(new JSONObject(chData.nodes).getJSONObject("apData"))) {
                 String m = n.optString("MacAddr").toLowerCase(Locale.US);
-                if (m.length() >= 11) prefixes.add(m.substring(0, 11));
+                if (m.length() < 11) continue;
+                if ("controller".equals(n.optString("role"))) ctrl.add(m.substring(0, 11));
+                else sats.add(m.substring(0, 11));
             }
         } catch (Exception ignored) { }
-        String width5 = "80MHz";
-        for (ZteClient.Radio r : chData.radios) if ("5GHz".equals(r.band())) width5 = nz(r.cfg.get("BandWidth"));
-        lastScan = ChannelAdvisor.analyze(results, own, prefixes, width5);
+        sats.removeAll(ctrl);
+        ZteClient.Radio r24 = radio("2.4GHz"), r5 = radio("5GHz");
+        String width5 = r5 != null ? nz(r5.cfg.get("BandWidth")) : "80MHz";
+        int cur24 = r24 != null ? parseInt(nz(r24.cfg.get("Channel"))) : -1;
+        int cur5 = r5 != null ? parseInt(nz(r5.cfg.get("Channel"))) : -1;
+        lastScan = ChannelAdvisor.analyze(results, own, ctrl, sats, cur24, cur5, width5,
+                allowedChannels(r24), allowedChannels(r5));
+        lastScan.scans = Math.max(1, scanRound);
         renderChannels();
+    }
+
+    private java.util.Set<Integer> allowedChannels(ZteClient.Radio r) {
+        java.util.Set<Integer> out = new java.util.HashSet<>();
+        if (r == null) return out;
+        String l = r.channelsByWidth.get("20MHz");
+        if (l == null && !r.channelsByWidth.isEmpty()) l = r.channelsByWidth.values().iterator().next();
+        if (l == null) return out;
+        for (String x : l.split(",")) {
+            int v = parseInt(x);
+            if (v > 0) out.add(v);
+        }
+        return out;
     }
 
     private ZteClient.Radio radio(String band) {
@@ -1882,12 +1962,21 @@ public class MainActivity extends Activity {
                 res.block5.isEmpty() ? "sem DFS" : "bloco " + res.block5 + ", sem DFS"));
         content.addView(hero, Ui.lp(this, Ui.MATCH, Ui.WRAP, 0));
 
-        TextView info = infoText(res.neighbors24 + " redes vizinhas no 2.4 GHz · " + res.neighbors5 + " no 5 GHz"
-                + (res.ignoredOwn > 0 ? " · " + res.ignoredOwn + " sinais do seu mesh ignorados" : ""));
+        TextView info = infoText(res.scans + (res.scans == 1 ? " leitura" : " leituras") + " · "
+                + res.neighbors24 + " redes no 2.4 GHz · " + res.neighbors5 + " no 5 GHz"
+                + (res.satellites > 0 ? " (inclui " + res.satellites + " sinais dos seus H196A)" : ""));
         content.addView(info);
+        if (res.neighbors5 == 0) {
+            content.addView(infoText("Nenhuma rede vizinha no 5 GHz: qualquer canal sem DFS serve. "
+                    + "Por isso o app mantém o canal atual (ou o 36)."));
+        } else if (res.tie5) {
+            content.addView(infoText("No 5 GHz os blocos sem DFS estão praticamente empatados; o app mantém o que já está em uso."));
+        }
+        if (res.tie24) content.addView(infoText("No 2.4 GHz há empate entre canais; o app prefere manter o atual."));
 
         // ---- gráficos
         content.addView(chartCard("2.4 GHz", res.score24, res.best24, r24 == null ? -1 : parseInt(nz(r24.cfg.get("Channel"))), false));
+        content.addView(scoreLine("Ocupação dos candidatos (menor = melhor): ", res.cand24));
         Map<Integer, Double> s5 = new LinkedHashMap<>();
         java.util.Set<String> allowed = new java.util.HashSet<>();
         if (r5 != null) {
@@ -1899,6 +1988,7 @@ public class MainActivity extends Activity {
         }
         View c5 = chartCard("5 GHz", s5, res.best5, r5 == null ? -1 : parseInt(nz(r5.cfg.get("Channel"))), true);
         content.addView(c5, Ui.lp(this, Ui.MATCH, Ui.WRAP, 10));
+        content.addView(scoreLine("Blocos sem DFS (menor = melhor): ", res.cand5));
 
         LinearLayout legend = Ui.hbox(this);
         legend.setPadding(Ui.dp(this, 6), Ui.dp(this, 12), 0, 0);
@@ -1912,10 +2002,24 @@ public class MainActivity extends Activity {
         again.setOnClickListener(v -> ensureLocationThenScan());
         content.addView(again, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 14));
         TextView note = Ui.text(this, "A medição vale para onde o celular está: faça o teste perto do Z1320. "
-                + "Barra mais alta = canal mais ocupado. O Android permite só 4 escaneamentos a cada 2 minutos; "
-                + "acima disso o app mostra o último resultado. Os pontos H196A escolhem o canal sozinhos.", 12.5f, Ui.OUTLINE, 400);
+                + "Barra mais alta = canal mais ocupado (conta quantas redes e a força do sinal de cada uma). "
+                + "Os seus H196A entram na conta como vizinhos, porque também ocupam o canal. "
+                + "O Android permite só 4 escaneamentos a cada 2 minutos; se passar disso, vale a última leitura.", 12.5f, Ui.OUTLINE, 400);
         note.setPadding(Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6), 0);
         content.addView(note);
+    }
+
+    private TextView scoreLine(String prefix, Map<String, Double> cand) {
+        StringBuilder sb = new StringBuilder(prefix);
+        boolean first = true;
+        for (Map.Entry<String, Double> e : cand.entrySet()) {
+            if (!first) sb.append(" · ");
+            sb.append(e.getKey()).append(" → ").append(Math.round(e.getValue()));
+            first = false;
+        }
+        TextView t = Ui.text(this, sb.toString(), 12.5f, Ui.ONV, 500);
+        t.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), 0);
+        return t;
     }
 
     private View recoRow(ZteClient.Radio r, int best, String extra) {

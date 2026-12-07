@@ -27,7 +27,10 @@ final class ChannelAdvisor {
         Map<Integer, Double> score5 = new LinkedHashMap<>();
         Map<Integer, Integer> count24 = new LinkedHashMap<>();
         Map<Integer, Integer> count5 = new LinkedHashMap<>();
-        int neighbors24, neighbors5, ignoredOwn;
+        int neighbors24, neighbors5, ignoredOwn, satellites, scans;
+        boolean tie24, tie5;
+        Map<String, Double> cand24 = new LinkedHashMap<>();
+        Map<String, Double> cand5 = new LinkedHashMap<>();
         int best24, best5;
         String block5 = "";
     }
@@ -60,7 +63,14 @@ final class ChannelAdvisor {
         }
     }
 
-    static Result analyze(List<ScanResult> scan, Set<String> ownSsids, Set<String> ownBssidPrefixes, String width5) {
+    /**
+     * @param controllerPrefixes começo do MAC do Z1320 (os sinais dele são ignorados)
+     * @param satellitePrefixes  começo do MAC dos H196A (contam como interferência: são vizinhos de verdade)
+     * @param cur24 / cur5       canal atual (desempate: se estiver tão bom quanto o melhor, fica nele)
+     */
+    static Result analyze(List<ScanResult> scan, Set<String> ownSsids, Set<String> controllerPrefixes,
+                          Set<String> satellitePrefixes, int cur24, int cur5, String width5,
+                          Set<Integer> allowed24, Set<Integer> allowed5) {
         Result res = new Result();
         for (int c : CH24) {
             res.score24.put(c, 0.0);
@@ -73,14 +83,21 @@ final class ChannelAdvisor {
         for (ScanResult r : scan) {
             String ssid = r.SSID == null ? "" : r.SSID;
             String bssid = r.BSSID == null ? "" : r.BSSID.toLowerCase();
-            boolean own = ownSsids.contains(ssid);
-            for (String p : ownBssidPrefixes) if (bssid.startsWith(p)) own = true;
-            if (own) {
+            int ch = channelOf(r.frequency);
+            if (ch < 0) continue;
+            boolean controller = false, satellite = false;
+            for (String p : controllerPrefixes) if (bssid.startsWith(p)) controller = true;
+            for (String p : satellitePrefixes) if (bssid.startsWith(p)) satellite = true;
+            if (!controller && !satellite && ownSsids.contains(ssid)) {
+                // rede sua com MAC diferente: se está no canal atual do Z1320, é ele mesmo
+                int cur = r.frequency < 3000 ? cur24 : cur5;
+                if (ch == cur) controller = true; else satellite = true;
+            }
+            if (controller) {
                 res.ignoredOwn++;
                 continue;
             }
-            int ch = channelOf(r.frequency);
-            if (ch < 0) continue;
+            if (satellite) res.satellites++;
             double w = weight(r.level);
             if (r.frequency < 3000) {
                 res.neighbors24++;
@@ -113,12 +130,26 @@ final class ChannelAdvisor {
             }
         }
 
-        // 2.4 GHz: só 1, 6 ou 11 (não se sobrepõem)
-        int best = 1;
-        for (int c : new int[]{1, 6, 11}) if (res.score24.get(c) < res.score24.get(best)) best = c;
+        // ---- 2.4 GHz: 1, 6 ou 11 (os que não se sobrepõem), só os que o mesh aceita
+        List<Integer> cand = new ArrayList<>();
+        for (int c : new int[]{1, 6, 11}) if (allowed24.isEmpty() || allowed24.contains(c)) cand.add(c);
+        if (cand.isEmpty()) cand.add(1);
+        double min = Double.MAX_VALUE;
+        for (int c : cand) {
+            double v = res.score24.get(c);
+            res.cand24.put(String.valueOf(c), v);
+            min = Math.min(min, v);
+        }
+        double tol24 = Math.max(3, min * 0.10); // diferença pequena = empate
+        int best = cand.get(0);
+        for (int c : cand) if (res.score24.get(c) < res.score24.get(best)) best = c;
+        if (cand.contains(cur24) && res.score24.get(cur24) <= min + tol24) best = cur24;
+        int ties = 0;
+        for (int c : cand) if (res.score24.get(c) <= min + tol24) ties++;
+        res.tie24 = ties > 1;
         res.best24 = best;
 
-        // 5 GHz: melhor bloco sem DFS conforme a largura atual, depois o canal mais livre dentro dele
+        // ---- 5 GHz: melhor bloco sem DFS conforme a largura, depois o canal mais livre dele
         int[][] blocks;
         if ("20MHz".equals(width5)) {
             blocks = new int[][]{{36}, {40}, {44}, {48}, {149}, {153}, {157}, {161}};
@@ -127,18 +158,44 @@ final class ChannelAdvisor {
         } else {
             blocks = BLOCKS_NO_DFS_80;
         }
-        int[] bestBlock = blocks[0];
-        double bestSum = Double.MAX_VALUE;
+        List<int[]> okBlocks = new ArrayList<>();
         for (int[] b : blocks) {
-            double s = 0;
-            for (int c : b) s += res.score5.get(c);
-            if (s < bestSum) {
-                bestSum = s;
-                bestBlock = b;
+            boolean all = true;
+            for (int c : b) if (!allowed5.isEmpty() && !allowed5.contains(c)) all = false;
+            if (all) okBlocks.add(b);
+        }
+        if (okBlocks.isEmpty()) okBlocks.add(blocks[0]);
+        double bmin = Double.MAX_VALUE;
+        for (int[] b : okBlocks) {
+            double sum = 0;
+            for (int c : b) sum += res.score5.get(c);
+            res.cand5.put(b.length > 1 ? b[0] + "–" + b[b.length - 1] : String.valueOf(b[0]), sum);
+            bmin = Math.min(bmin, sum);
+        }
+        double tol5 = Math.max(3, bmin * 0.10);
+        int[] bestBlock = okBlocks.get(0);
+        for (int[] b : okBlocks) {
+            double sum = 0;
+            for (int c : b) sum += res.score5.get(c);
+            if (sum <= bmin + 1e-9) { bestBlock = b; break; }
+        }
+        int tiesB = 0;
+        int[] curBlock = null;
+        for (int[] b : okBlocks) {
+            double sum = 0;
+            for (int c : b) sum += res.score5.get(c);
+            if (sum <= bmin + tol5) {
+                tiesB++;
+                for (int c : b) if (c == cur5) curBlock = b;
             }
         }
+        if (curBlock != null) bestBlock = curBlock; // empate: mantém onde já está
+        res.tie5 = tiesB > 1;
         int b5 = bestBlock[0];
         for (int c : bestBlock) if (res.score5.get(c) < res.score5.get(b5)) b5 = c;
+        boolean curIn = false;
+        for (int c : bestBlock) if (c == cur5) curIn = true;
+        if (curIn && res.score5.get(cur5) <= res.score5.get(b5) + tol5) b5 = cur5;
         res.best5 = b5;
         res.block5 = bestBlock.length > 1 ? bestBlock[0] + "–" + bestBlock[bestBlock.length - 1] : "";
         return res;
