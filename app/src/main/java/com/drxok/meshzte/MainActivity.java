@@ -1889,6 +1889,27 @@ public class MainActivity extends Activity {
             hv.setPending(x, y);
             measure(m.id, x, y, hv);
         });
+        hv.setOnPointTap(idx -> {
+            SignalMaps.Point pt = m.points.get(idx);
+            show(dialog(pt.label.isEmpty() ? "Ponto medido" : pt.label)
+                    .setMessage(pointText(pt))
+                    .setPositiveButton("Renomear", (dd, w) -> renamePoints(m.id, idx, null, pt.label))
+                    .setNeutralButton("Apagar", (dd, w) -> {
+                        List<SignalMaps.Map> a2 = SignalMaps.load(this);
+                        SignalMaps.Map m2 = SignalMaps.find(a2, m.id);
+                        if (m2 != null && idx < m2.points.size()) {
+                            m2.points.remove(idx);
+                            SignalMaps.save(this, a2);
+                        }
+                        openMap(m.id);
+                    })
+                    .setNegativeButton("Medir de novo aqui", (dd, w) -> {
+                        if (measuring) return;
+                        hv.setPending(pt.x, pt.y);
+                        replaceIdx = idx;
+                        measure(m.id, pt.x, pt.y, hv);
+                    }));
+        });
         hv.setOnLongPoint(idx -> show(dialog("Apagar este ponto?")
                 .setMessage(pointText(m.points.get(idx)))
                 .setPositiveButton("Apagar", (dd, w) -> {
@@ -1934,7 +1955,15 @@ public class MainActivity extends Activity {
             List<Map.Entry<String, List<SignalMaps.Point>>> rooms = new ArrayList<>(byRoom.entrySet());
             Collections.sort(rooms, (a, b) -> Integer.compare(avg(a.getValue()), avg(b.getValue())));
             content.addView(Ui.groupLabel(this, "Cômodos, do pior para o melhor"));
-            for (Map.Entry<String, List<SignalMaps.Point>> e : rooms) content.addView(roomCard(e.getKey(), e.getValue()));
+            for (Map.Entry<String, List<SignalMaps.Point>> e : rooms) {
+                View rc = roomCard(e.getKey(), e.getValue());
+                String room = e.getKey();
+                rc.setOnClickListener(v -> renamePoints(m.id, -1, room, room.equals("Sem nome") ? "" : room));
+                content.addView(rc);
+            }
+            TextView rh = Ui.text(this, "Toque num cômodo ou num ponto do mapa para renomear.", 12.5f, Ui.OUTLINE, 400);
+            rh.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), 0, 0);
+            content.addView(rh);
         }
         scroll.post(() -> scroll.scrollTo(0, keepScroll));
     }
@@ -2049,6 +2078,7 @@ public class MainActivity extends Activity {
             final int link = linkSum[0] / cnt[0];
             final String band = freq[0] >= 5900 ? "6 GHz" : (freq[0] >= 4900 ? "5 GHz" : "2.4 GHz");
             final ZteClient cl = client;
+            final String[] meshBand = {null};
             bg.execute(() -> {
                 String node = "";
                 try {
@@ -2072,6 +2102,9 @@ public class MainActivity extends Activity {
                             if (ip != null && ip.equals(c.optString("IpAddr"))) {
                                 String nn = names.get(c.optString("parent"));
                                 node = nn != null ? nn : c.optString("parent");
+                                String at = c.optString("AccessType");
+                                if ("1".equals(at)) meshBand[0] = "2.4 GHz";
+                                else if ("2".equals(at)) meshBand[0] = "5 GHz";
                             }
                         }
                     }
@@ -2080,7 +2113,7 @@ public class MainActivity extends Activity {
                 ui.post(() -> {
                     measuring = false;
                     setBusy(false);
-                    askLabelAndSave(mapId, x, y, rssi, link, band, fnode);
+                    askLabelAndSave(mapId, x, y, rssi, link, meshBand[0] != null ? meshBand[0] : band, fnode);
                 });
             });
         };
@@ -2089,6 +2122,35 @@ public class MainActivity extends Activity {
     }
 
     private final long[] startMs = {0};
+    private int replaceIdx = -1;
+
+    /** idx >= 0: renomeia um ponto; room != null: renomeia todos os pontos daquele cômodo. */
+    private void renamePoints(String mapId, int idx, String room, String current) {
+        LinearLayout box = dialogBox();
+        box.addView(Ui.fieldLabel(this, "Nome do lugar"));
+        EditText e = Ui.input(this, "Ex.: Quarto, Sala, Varanda", current, false);
+        box.addView(e);
+        show(dialog(room != null ? "Renomear cômodo" : "Renomear ponto")
+                .setView(box)
+                .setPositiveButton("Salvar", (dd, w) -> {
+                    String n = e.getText().toString().trim();
+                    List<SignalMaps.Map> all = SignalMaps.load(this);
+                    SignalMaps.Map m = SignalMaps.find(all, mapId);
+                    if (m != null) {
+                        if (idx >= 0 && idx < m.points.size()) {
+                            m.points.get(idx).label = n;
+                        } else if (room != null) {
+                            for (SignalMaps.Point p : m.points) {
+                                String k = p.label == null || p.label.isEmpty() ? "Sem nome" : p.label;
+                                if (k.equals(room)) p.label = n;
+                            }
+                        }
+                        SignalMaps.save(this, all);
+                    }
+                    openMap(mapId);
+                })
+                .setNegativeButton("Cancelar", null));
+    }
 
     private void askLabelAndSave(String mapId, float x, float y, int rssi, int link, String band, String node) {
         LinearLayout box = dialogBox();
@@ -2116,16 +2178,25 @@ public class MainActivity extends Activity {
                 p.node = node;
                 p.label = l;
                 p.time = System.currentTimeMillis();
-                m.points.add(p);
+                if (replaceIdx >= 0 && replaceIdx < m.points.size()) {
+                    if (l.isEmpty()) p.label = m.points.get(replaceIdx).label;
+                    m.points.set(replaceIdx, p);
+                } else {
+                    m.points.add(p);
+                }
                 SignalMaps.save(this, all);
             }
+            replaceIdx = -1;
             openMap(mapId);
         };
         show(dialog("Medição pronta")
                 .setView(box)
                 .setCancelable(false)
                 .setPositiveButton("Salvar", (dd, w) -> save.run())
-                .setNegativeButton("Descartar", (dd, w) -> openMap(mapId)));
+                .setNegativeButton("Descartar", (dd, w) -> {
+                    replaceIdx = -1;
+                    openMap(mapId);
+                }));
     }
 
     // ================================================================= MELHOR CANAL

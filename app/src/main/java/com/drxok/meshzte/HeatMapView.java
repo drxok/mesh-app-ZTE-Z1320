@@ -27,7 +27,7 @@ class HeatMapView extends View {
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint heatPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private OnTap onTap;
-    private OnPoint onLong;
+    private OnPoint onLong, onPointTap;
     private final GestureDetector gd;
     private float pending = -1, pendingY = -1;
 
@@ -39,6 +39,11 @@ class HeatMapView extends View {
             @Override public boolean onDown(MotionEvent e) { return true; }
 
             @Override public boolean onSingleTapUp(MotionEvent e) {
+                int hit = nearest(e.getX(), e.getY());
+                if (hit >= 0 && onPointTap != null) {
+                    onPointTap.point(hit);
+                    return true;
+                }
                 if (onTap == null || !area.contains(e.getX(), e.getY())) return false;
                 onTap.tap((e.getX() - area.left) / area.width(), (e.getY() - area.top) / area.height());
                 return true;
@@ -53,6 +58,7 @@ class HeatMapView extends View {
 
     void setOnTap(OnTap t) { onTap = t; }
     void setOnLongPoint(OnPoint p) { onLong = p; }
+    void setOnPointTap(OnPoint p) { onPointTap = p; }
 
     void setData(Bitmap plan, List<SignalMaps.Point> points) {
         this.plan = plan;
