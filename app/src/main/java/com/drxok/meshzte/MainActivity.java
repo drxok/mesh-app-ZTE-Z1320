@@ -195,7 +195,8 @@ public class MainActivity extends Activity {
     protected void onRestart() {
         super.onRestart();
         if (client != null && content != null) {
-            if (channelScreen) openChannelScan();
+            if (diagScreen) { /* mantém a tela e o resultado */ }
+            else if (channelScreen) openChannelScan();
             else if (mapScreen != null) {
                 if (mapScreen.isEmpty()) openMaps(); else openMap(mapScreen);
             }
@@ -463,6 +464,7 @@ public class MainActivity extends Activity {
     }
 
     private void showTab(int i) {
+        diagScreen = false;
         channelScreen = false;
         mapScreen = null;
         if (i != currentTab) selectedMac = null;
@@ -1374,6 +1376,7 @@ public class MainActivity extends Activity {
         List<ZteClient.Radio> radios;
         Map<String, String> sntp;
         Map<String, String> dev;
+        Map<String, String> dhcp;
     }
 
     private void loadSettings() {
@@ -1382,6 +1385,13 @@ public class MainActivity extends Activity {
             SettingsData d = new SettingsData();
             d.radios = client.radios();
             d.sntp = client.sntp();
+            try {
+                d.dhcp = client.dhcpConfig();
+            } catch (ZteClient.SessionExpired e) {
+                throw e;
+            } catch (Exception e) {
+                d.dhcp = null;
+            }
             try {
                 d.dev = client.deviceInfo();
             } catch (ZteClient.SessionExpired e) {
@@ -1457,6 +1467,29 @@ public class MainActivity extends Activity {
             edit.setOnClickListener(v -> sntpDialog(d.sntp));
             ntp.addView(edit, Ui.lp(this, Ui.MATCH, Ui.dp(this, 48), 0));
             content.addView(ntp, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
+
+            // ---- DNS
+            if (d.dhcp != null && d.dhcp.get("IPAddr") != null) {
+                LinearLayout dn = Ui.card(this, Ui.S1, 32, 18);
+                dn.addView(Ui.text(this, "DNS da casa", 13, Ui.ONV, 400));
+                boolean isp = !"0".equals(d.dhcp.get("DnsServerSource"));
+                String d1 = nz(d.dhcp.get("DNSServer1")), d2 = nz(d.dhcp.get("DNSServer2"));
+                TextView dt = Ui.text(this, isp ? "Da operadora" : dnsName(d1), 22, Ui.ON, 750);
+                dt.setPadding(0, Ui.dp(this, 4), 0, 0);
+                dn.addView(dt);
+                String sub = isp ? "O mesh repassa o DNS que recebe da internet"
+                        : d1 + ("0.0.0.0".equals(d2) || d2.isEmpty() ? "" : "\n" + d2);
+                TextView ds = Ui.text(this, sub, 13.5f, Ui.ONV, 400);
+                ds.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 12));
+                dn.addView(ds);
+                TextView de = Ui.button(this, "Trocar DNS", Ui.TONAL, 24, 0);
+                de.setOnClickListener(v -> dnsDialog(isp, d1, d2));
+                dn.addView(de, Ui.lp(this, Ui.MATCH, Ui.dp(this, 48), 0));
+                content.addView(dn, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
+            }
+            TextView diagBtn = Ui.button(this, "Diagnóstico (ping e traceroute)", Ui.TONAL, 24, R.drawable.ic_radar);
+            diagBtn.setOnClickListener(v -> openDiag());
+            content.addView(diagBtn, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 12));
 
             // ---- segundo plano
             content.addView(Ui.sectionTitle(this, "Segundo plano", null));
@@ -1637,6 +1670,223 @@ public class MainActivity extends Activity {
             return c >= 52 && c <= 144;
         } catch (NumberFormatException e) {
             return false;
+        }
+    }
+
+    // ================================================================= DNS
+
+    private static final String[][] DNS_PRESETS = {
+            {"AdGuard", "94.140.14.14", "94.140.15.15", "Bloqueia anúncios e rastreadores"},
+            {"AdGuard Família", "94.140.14.15", "94.140.15.16", "Anúncios + sites adultos, busca segura"},
+            {"Cloudflare", "1.1.1.1", "1.0.0.1", "Rápido, não bloqueia nada"},
+            {"Cloudflare Família", "1.1.1.3", "1.0.0.3", "Bloqueia malware e sites adultos"},
+            {"Google", "8.8.8.8", "8.8.4.4", "Padrão, não bloqueia nada"},
+            {"Quad9", "9.9.9.9", "149.112.112.112", "Bloqueia sites de golpe e malware"},
+    };
+
+    private static String dnsName(String ip) {
+        for (String[] p : DNS_PRESETS) if (p[1].equals(ip)) return p[0];
+        return "Personalizado";
+    }
+
+    private void dnsDialog(boolean isp, String cur1, String cur2) {
+        LinearLayout box = dialogBox();
+        EditText f1 = Ui.input(this, "DNS primário", isp ? "" : cur1, false);
+        EditText f2 = Ui.input(this, "DNS secundário (opcional)", isp || "0.0.0.0".equals(cur2) ? "" : cur2, false);
+        boolean[] useIsp = {isp};
+        List<TextView> chips = new ArrayList<>();
+        TextView desc = Ui.text(this, "", 13, Ui.ONV, 400);
+        LinearLayout fields = Ui.vbox(this);
+        Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> {
+            fields.setVisibility(useIsp[0] ? View.GONE : View.VISIBLE);
+            String a = f1.getText().toString().trim();
+            String txt = "O mesh repassa o DNS da operadora.";
+            if (!useIsp[0]) {
+                txt = "Endereços próprios.";
+                for (String[] p : DNS_PRESETS) if (p[1].equals(a)) txt = p[3] + ".";
+            }
+            desc.setText(txt);
+            for (int i = 0; i < chips.size(); i++) {
+                boolean sel = i == 0 ? useIsp[0] : (!useIsp[0] && DNS_PRESETS[i - 1][1].equals(a));
+                chips.get(i).setBackground(Ui.round(this, sel ? Ui.SEC_C : Ui.S3, 10));
+                chips.get(i).setTextColor(sel ? Ui.ON_SEC_C : Ui.ONV);
+            }
+        };
+        android.widget.GridLayout grid = new android.widget.GridLayout(this);
+        grid.setColumnCount(2);
+        String[] labels = new String[DNS_PRESETS.length + 1];
+        labels[0] = "Da operadora";
+        for (int i = 0; i < DNS_PRESETS.length; i++) labels[i + 1] = DNS_PRESETS[i][0];
+        for (int i = 0; i < labels.length; i++) {
+            final int idx = i;
+            TextView c = Ui.filterChip(this, labels[i], false);
+            c.setGravity(Gravity.CENTER);
+            c.setOnClickListener(v -> {
+                if (idx == 0) useIsp[0] = true;
+                else {
+                    useIsp[0] = false;
+                    f1.setText(DNS_PRESETS[idx - 1][1]);
+                    f2.setText(DNS_PRESETS[idx - 1][2]);
+                }
+                refresh[0].run();
+            });
+            android.widget.GridLayout.LayoutParams gp = new android.widget.GridLayout.LayoutParams(
+                    android.widget.GridLayout.spec(i / 2), android.widget.GridLayout.spec(i % 2, 1f));
+            gp.width = 0;
+            gp.height = Ui.dp(this, 40);
+            gp.setMargins(Ui.dp(this, 3), Ui.dp(this, 3), Ui.dp(this, 3), Ui.dp(this, 3));
+            chips.add(c);
+            grid.addView(c, gp);
+        }
+        box.addView(grid);
+        desc.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), 0, Ui.dp(this, 4));
+        box.addView(desc);
+        fields.addView(Ui.fieldLabel(this, "DNS primário"));
+        fields.addView(f1);
+        fields.addView(Ui.fieldLabel(this, "DNS secundário"));
+        fields.addView(f2);
+        box.addView(fields);
+        TextView note = Ui.text(this, "Cada aparelho passa a usar o DNS novo quando reconectar no Wi-Fi.", 12.5f, Ui.OUTLINE, 400);
+        note.setPadding(Ui.dp(this, 4), Ui.dp(this, 12), 0, 0);
+        box.addView(note);
+        android.text.TextWatcher tw = new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence a, int b, int c, int d) { }
+            public void onTextChanged(CharSequence a, int b, int c, int d) { }
+            public void afterTextChanged(android.text.Editable e) { refresh[0].run(); }
+        };
+        f1.addTextChangedListener(tw);
+        refresh[0].run();
+        ScrollView sv = new ScrollView(this);
+        sv.addView(box);
+        show(dialog("DNS da casa")
+                .setView(sv)
+                .setPositiveButton("Aplicar", (dd, w) -> {
+                    String a = f1.getText().toString().trim(), b = f2.getText().toString().trim();
+                    if (!useIsp[0]) {
+                        if (!ZteClient.validIp(a) || (!b.isEmpty() && !ZteClient.validIp(b))) {
+                            toast("Endereço de DNS inválido (use o formato 1.2.3.4)");
+                            return;
+                        }
+                    }
+                    run(() -> {
+                        if (useIsp[0]) client.saveDns(null, null);
+                        else client.saveDns(a, b);
+                        return true;
+                    }, ok -> {
+                        toast("DNS aplicado");
+                        showTab(3);
+                    });
+                })
+                .setNegativeButton("Cancelar", null));
+    }
+
+    // ================================================================= DIAGNÓSTICO
+
+    private boolean diagScreen = false;
+    private String diagOut = null;
+
+    private void openDiag() {
+        diagScreen = true;
+        channelScreen = false;
+        mapScreen = null;
+        buildNav();
+        content.removeAllViews();
+        scroll.scrollTo(0, 0);
+        content.addView(simpleBack("Feito pelo próprio mesh", "Diagnóstico", () -> showTab(3)));
+
+        LinearLayout c = Ui.card(this, Ui.S1, 32, 18);
+        c.addView(Ui.fieldLabel(this, "Endereço ou site"));
+        EditText host = Ui.input(this, "8.8.8.8", prefs.getString("diag_host", "8.8.8.8"), false);
+        c.addView(host);
+        LinearLayout quick = Ui.hbox(this);
+        quick.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 12));
+        for (String q : new String[]{"8.8.8.8", "1.1.1.1", "google.com", "192.168.0.1"}) {
+            TextView ch = Ui.filterChip(this, q, false);
+            ch.setOnClickListener(v -> host.setText(q));
+            quick.addView(ch);
+            quick.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 6), 1));
+        }
+        android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(quick);
+        c.addView(hs);
+        LinearLayout btns = Ui.hbox(this);
+        TextView ping = Ui.button(this, "Ping", Ui.FILLED, 24, 0);
+        TextView trace = Ui.button(this, "Traceroute", Ui.TONAL, 24, 0);
+        btns.addView(ping, Ui.weighted(this, 52, 1f, 0));
+        btns.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 10), 1));
+        btns.addView(trace, Ui.weighted(this, 52, 1f, 0));
+        c.addView(btns);
+        content.addView(c);
+
+        TextView hint = Ui.text(this, "Ping: mede o tempo de resposta e a perda de pacotes.\n"
+                + "Traceroute: mostra cada salto até o destino (o 1º costuma ser o modem da Claro, 192.168.0.1). "
+                + "Pode levar até 1 minuto.", 12.5f, Ui.OUTLINE, 400);
+        hint.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8), 0);
+        content.addView(hint);
+
+        LinearLayout res = Ui.card(this, Ui.S1, 28, 16);
+        TextView summary = Ui.text(this, "", 20, Ui.ON, 750);
+        TextView out = Ui.text(this, "", 12, Ui.ONV, 400);
+        out.setTypeface(android.graphics.Typeface.MONOSPACE);
+        out.setTextIsSelectable(true);
+        out.setPadding(0, Ui.dp(this, 8), 0, 0);
+        android.widget.HorizontalScrollView oh = new android.widget.HorizontalScrollView(this);
+        oh.addView(out);
+        res.addView(summary);
+        res.addView(oh);
+        res.setVisibility(diagOut == null ? View.GONE : View.VISIBLE);
+        content.addView(res, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
+        if (diagOut != null) showDiag(diagOut, summary, out);
+
+        View.OnClickListener go = v -> {
+            String h = host.getText().toString().trim();
+            if (h.isEmpty() || !h.matches("[A-Za-z0-9.:-]+")) {
+                toast("Endereço inválido");
+                return;
+            }
+            prefs.edit().putString("diag_host", h).apply();
+            boolean isPing = v == ping;
+            res.setVisibility(View.VISIBLE);
+            summary.setText(isPing ? "Pingando " + h + "…" : "Rastreando " + h + "…");
+            out.setText("");
+            ping.setEnabled(false);
+            trace.setEnabled(false);
+            ping.setAlpha(.5f);
+            trace.setAlpha(.5f);
+            run(() -> isPing ? client.ping(h, 4) : client.traceroute(h), r -> {
+                diagOut = r;
+                if (!diagScreen) return;
+                showDiag(r, summary, out);
+                ping.setEnabled(true);
+                trace.setEnabled(true);
+                ping.setAlpha(1f);
+                trace.setAlpha(1f);
+            });
+        };
+        ping.setOnClickListener(go);
+        trace.setOnClickListener(go);
+    }
+
+    private void showDiag(String r, TextView summary, TextView out) {
+        out.setText(r);
+        java.util.regex.Matcher loss = java.util.regex.Pattern.compile("(\\d+)% packet loss").matcher(r);
+        java.util.regex.Matcher avg = java.util.regex.Pattern.compile("min/avg/max = [\\d.]+/([\\d.]+)/").matcher(r);
+        if (loss.find()) {
+            int l = Integer.parseInt(loss.group(1));
+            String a = avg.find() ? avg.group(1) + " ms de média" : "sem resposta";
+            summary.setText(a + " · " + l + "% de perda");
+            summary.setTextColor(l == 0 ? Ui.GOOD : l < 50 ? Ui.TER : Ui.ERR);
+        } else if (r.startsWith("traceroute")) {
+            int hops = 0;
+            for (String line : r.split("\n")) if (line.trim().matches("^\\d+\\s.*")) hops++;
+            summary.setText(hops + (hops == 1 ? " salto" : " saltos")
+                    + (r.contains("Traceroute Complete") ? " até o destino" : ""));
+            summary.setTextColor(Ui.ON);
+        } else {
+            summary.setText("Resultado");
+            summary.setTextColor(Ui.ON);
         }
     }
 

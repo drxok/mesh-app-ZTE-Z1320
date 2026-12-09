@@ -689,6 +689,86 @@ public class ZteClient {
         requireOk(post("wlan_band_steering_lua.lua", body, t), "Direcionamento de banda");
     }
 
+    // ---------------------------------------------------------- DNS (Servidor DHCP)
+
+    /** Campos do quadro "Servidor DHCP" (DnsServerSource 1 = ISP DNS ligado). */
+    public Map<String, String> dhcpConfig() throws IOException, ZteException {
+        view("lanMgrIpv4");
+        return Xml.first(data("dhcp4s_dhcpbasiccfg_lua.lua"), "OBJ_Br0AndDhcpsHosCfg_ID");
+    }
+
+    /** dns1 == null volta para o DNS da operadora. Os outros campos são mantidos como estão. */
+    public void saveDns(String dns1, String dns2) throws IOException, ZteException {
+        String t = view("lanMgrIpv4");
+        Map<String, String> m = Xml.first(data("dhcp4s_dhcpbasiccfg_lua.lua"), "OBJ_Br0AndDhcpsHosCfg_ID");
+        if (m.get("IPAddr") == null) throw new ZteException("O mesh não devolveu a configuração do DHCP");
+        String host = m.get("IPAddr");
+        StringBuilder b = new StringBuilder("IF_ACTION=Apply");
+        b.append("&IF_URL_HOST=").append(enc(host));
+        b.append("&_InstID=").append(enc(m.get("_InstID") == null ? "IGD" : m.get("_InstID")));
+        b.append("&IPAddr=").append(enc(host));
+        b.append("&SubMask=").append(enc(m.get("SubMask")));
+        b.append("&SubnetMask=").append(enc(m.get("SubnetMask")));
+        b.append("&MinAddress=").append(enc(m.get("MinAddress")));
+        b.append("&MaxAddress=").append(enc(m.get("MaxAddress")));
+        b.append("&IPRouters=");
+        if (dns1 != null) {
+            b.append("&DNSServer1=").append(enc(dns1));
+            b.append("&DNSServer2=").append(enc(dns2 == null || dns2.isEmpty() ? "0.0.0.0" : dns2));
+        }
+        b.append("&LeaseTime=").append(enc(m.get("LeaseTime")));
+        b.append("&ServerEnable=").append(enc(m.get("ServerEnable") == null ? "1" : m.get("ServerEnable")));
+        b.append("&DnsServerSource=").append(dns1 == null ? "1" : "0");
+        b.append("&Btn_cancel_DHCPBasicCfg=&Btn_apply_DHCPBasicCfg=");
+        requireOk(post("dhcp4s_dhcpbasiccfg_lua.lua", b.toString(), t), "Salvar DNS");
+    }
+
+    public static boolean validIp(String s) {
+        if (s == null) return false;
+        String[] p = s.trim().split("\\.");
+        if (p.length != 4) return false;
+        for (String x : p) {
+            if (x.isEmpty() || x.length() > 3) return false;
+            for (char c : x.toCharArray()) if (c < '0' || c > '9') return false;
+            if (Integer.parseInt(x) > 255) return false;
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------- DIAGNÓSTICO
+
+    /** Ping feito pelo mesh. Espera até ~40 s e devolve o texto do resultado. */
+    public String ping(String host, int count) throws IOException, ZteException {
+        String t = view("networkDiag");
+        String body = "IF_ACTION=PingDiagnosis&_InstID=&Host=" + enc(host) + "&Interface=&NumofRepeat=" + count
+                + "&DataBlockSize=56&Timeout=2000&Btn_PingDiagnosis=";
+        requireOk(post("networkdiag_ping_lua.lua", body, t), "Ping");
+        return waitDiag("networkdiag_ping_lua.lua", "OBJ_DEVPING_ID", "PingAck", 40);
+    }
+
+    public String traceroute(String host) throws IOException, ZteException {
+        String t = view("networkDiag");
+        String body = "IF_ACTION=TraceRouteDiagnosis&_InstID=&Control=0&Host=" + enc(host)
+                + "&Interface=&MaxHopCount=30&Timeout=5000&Protocol=UDP&Btn_TraceRouteDiagnosis=";
+        requireOk(post("networkdiag_traceroute_lua.lua", body, t), "Traceroute");
+        return waitDiag("networkdiag_traceroute_lua.lua", "OBJ_TRACERT_ID", "Result", 150);
+    }
+
+    private String waitDiag(String lua, String obj, String field, int maxSec) throws IOException, ZteException {
+        long end = System.currentTimeMillis() + maxSec * 1000L;
+        while (System.currentTimeMillis() < end) {
+            try { Thread.sleep(2000); } catch (InterruptedException e) { throw new ZteException("Cancelado"); }
+            Map<String, String> m = Xml.first(data(lua), obj);
+            String st = m.get("DiagnosticsState");
+            if (st != null && !st.equals("Requested") && !st.equals("None")) {
+                String r = m.get(field);
+                if (r == null || r.equals("NULL") || r.trim().isEmpty()) return "Sem resposta (" + st + ")";
+                return r.trim();
+            }
+        }
+        throw new ZteException("O mesh demorou demais para responder");
+    }
+
     // ---------------------------------------------------------- REINICIAR
 
     public void reboot() throws IOException, ZteException {
