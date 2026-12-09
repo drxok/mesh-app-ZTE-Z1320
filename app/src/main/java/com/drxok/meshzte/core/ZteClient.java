@@ -807,15 +807,29 @@ public class ZteClient {
         for (Map<String, String> r : qosRules()) {
             if (m.equalsIgnoreCase(r.get("MACSrc"))) { removeQosRule(r); break; }
         }
-        String alias = ("Prio " + (name == null ? "" : name)).replaceAll("[^A-Za-z0-9 _.-]", "").trim();
+        String alias = ("Prio " + (name == null ? "" : name)).replaceAll("[^A-Za-z0-9 ]", " ").replaceAll(" +", " ").trim();
         if (alias.length() > 21) alias = alias.substring(0, 21).trim();
         if (alias.length() < 1) alias = "Prio";
         Map<String, String> r = new LinkedHashMap<>();
         r.put("Enable", "1"); r.put("_OBJ_InstID", "-1"); r.put("Alias", alias); r.put("Order", "");
         r.put("AllInterface", "0"); r.put("DevIn", "LAN"); r.put("MACSrc", m); r.put("MACDest", "");
         r.put("VlanPrio", "-1"); r.put("VlanPrioMark", "-1"); r.put("DscpMark", "-1"); r.put("TrafficClass", "1");
-        String t = view("qosType");
-        requireOk(post("qos_type_m.lua", qcBody("Apply", r), t), "Criar prioridade");
+        // MAC de destino "qualquer": a página manda os campos vazios (":::::") ou zerados
+        ZteException last = null;
+        for (String dest : new String[]{":::::", "00:00:00:00:00:00"}) {
+            r.put("MACDest", dest);
+            try {
+                String t = view("qosType");
+                requireOk(post("qos_type_m.lua", qcBody("Apply", r), t), "Criar prioridade");
+                last = null;
+                break;
+            } catch (SessionExpired e) {
+                throw e;
+            } catch (ZteException e) {
+                last = e;
+            }
+        }
+        if (last != null) throw last;
         if (!qosEnabled()) setQos(true);
     }
 
