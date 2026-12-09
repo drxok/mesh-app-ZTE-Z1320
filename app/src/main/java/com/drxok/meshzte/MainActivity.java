@@ -1092,18 +1092,18 @@ public class MainActivity extends Activity {
 
         // direcionamento de banda
         if (bandSteer >= 0) {
-            boolean on = bandSteer == 1;
-            FrameLayout tg = Ui.toggle(this, on);
+            boolean bsOn = bandSteer == 1;
+            FrameLayout tg = Ui.toggle(this, bsOn);
             LinearLayout row = Ui.listRow(this, null, false, 0, 0, "Direcionamento de banda",
-                    on ? "Ligado: o mesh empurra os aparelhos para o 5 GHz quando o sinal é bom"
+                    bsOn ? "Ligado: o mesh empurra os aparelhos para o 5 GHz quando o sinal é bom"
                        : "Desligado: cada aparelho escolhe a faixa sozinho", tg);
-            row.setOnClickListener(v -> show(dialog(on ? "Desligar o direcionamento?" : "Ligar o direcionamento?")
-                    .setMessage(on
+            row.setOnClickListener(v -> show(dialog(bsOn ? "Desligar o direcionamento?" : "Ligar o direcionamento?")
+                    .setMessage(bsOn
                             ? "Os aparelhos passam a escolher sozinhos entre 2.4 e 5 GHz. O Wi-Fi pode piscar por alguns segundos."
                             : "O mesh passa a empurrar os aparelhos para o 5 GHz quando o sinal permite. "
                             + "A rede de 5 GHz fica com o mesmo nome e senha da de 2.4 GHz. O Wi-Fi pode piscar por alguns segundos.")
-                    .setPositiveButton(on ? "Desligar" : "Ligar", (dd, w) -> run(() -> {
-                        client.setBandSteering(!on);
+                    .setPositiveButton(bsOn ? "Desligar" : "Ligar", (dd, w) -> run(() -> {
+                        client.setBandSteering(!bsOn);
                         return client.bandSteering();
                     }, now -> {
                         bandSteer = now ? 1 : 0;
