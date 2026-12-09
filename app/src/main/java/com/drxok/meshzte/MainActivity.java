@@ -755,6 +755,8 @@ public class MainActivity extends Activity {
     static class ClientsData {
         String clients, nodes;
         ZteClient.AclState acl;
+        List<Map<String, String>> qos = new ArrayList<>();
+        boolean qosOn;
     }
 
     private void loadClients() {
@@ -770,6 +772,12 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 d.acl = new ZteClient.AclState();
             }
+            try {
+                d.qos = client.qosRules();
+                d.qosOn = client.qosEnabled();
+            } catch (ZteClient.SessionExpired e) {
+                throw e;
+            } catch (Exception ignored) { }
             return d;
         }, d -> {
             lastClients = d;
@@ -829,7 +837,10 @@ public class MainActivity extends Activity {
                     + (rssiOk(sel) ? " · " + sel.optString("Rssi") + " dBm" : "")
                     + " · " + nz(nodeNames.get(sel.optString("parent")))
                     : "fora da rede";
+            Map<String, String> prio = null;
+            for (Map<String, String> r : d.qos) if (selectedMac.equalsIgnoreCase(r.get("MACSrc"))) prio = r;
             content.addView(selectedCard(name, sub, selectedMac, blocked));
+            content.addView(prioCard(name, selectedMac, prio, d.qosOn));
         }
 
         // agrupados por ponto do mesh
@@ -942,6 +953,45 @@ public class MainActivity extends Activity {
             else confirmBlock(name, mac);
         });
         return card;
+    }
+
+    private View prioCard(String name, String mac, Map<String, String> rule, boolean qosOn) {
+        boolean on = rule != null && qosOn;
+        FrameLayout tg = Ui.toggle(this, on);
+        String sub = on ? "O que ele envia passa na frente (jogo, chamada)"
+                : rule != null ? "Regra criada, mas o QoS do mesh está desligado"
+                : "Passa na frente quando a internet estiver cheia";
+        LinearLayout row = Ui.listRow(this, null, false, 0, 0, "Prioridade", sub, tg);
+        row.setBackground(Ui.round(this, Ui.S1, 24));
+        row.setOnClickListener(v -> {
+            if (on) {
+                run(() -> {
+                    client.removeQosRule(rule);
+                    return true;
+                }, ok -> {
+                    toast("Prioridade removida");
+                    loadClientsKeep();
+                });
+            } else {
+                show(dialog("Dar prioridade a " + name + "?")
+                        .setMessage("Quando a internet estiver cheia, o que este aparelho envia passa na frente "
+                                + "(bom para jogo online e chamada de vídeo).\n\n"
+                                + "Não limita a velocidade de ninguém, e o download quase não muda: quem controla "
+                                + "é a operadora. O app liga o QoS do mesh se estiver desligado.")
+                        .setPositiveButton("Dar prioridade", (dd, w) -> run(() -> {
+                            client.prioritize(mac, name);
+                            return true;
+                        }, ok -> {
+                            toast("Prioridade ligada");
+                            loadClientsKeep();
+                        }))
+                        .setNegativeButton("Cancelar", null));
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP);
+        lp.topMargin = Ui.dp(this, 8);
+        row.setLayoutParams(lp);
+        return row;
     }
 
     private boolean matchesFilter(JSONObject c) {

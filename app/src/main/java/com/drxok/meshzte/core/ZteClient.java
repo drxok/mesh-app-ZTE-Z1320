@@ -769,6 +769,61 @@ public class ZteClient {
         throw new ZteException("O mesh demorou demais para responder");
     }
 
+    // ---------------------------------------------------------- QoS (prioridade por aparelho)
+
+    public boolean qosEnabled() throws IOException, ZteException {
+        view("qosBasic");
+        return "1".equals(Xml.first(data("qos_basic_m.lua"), "OBJ_QOSQB_ID").get("Enable"));
+    }
+
+    public void setQos(boolean on) throws IOException, ZteException {
+        String t = view("qosBasic");
+        requireOk(post("qos_basic_m.lua", "IF_ACTION=Apply&OBJ_QOSQB_ID._OBJ_InstID=IGD&OBJ_QOSQB_ID.Enable="
+                + (on ? "1" : "0"), t), "QoS");
+    }
+
+    /** Regras de classificação (chaves sem o prefixo OBJ_QOSQC_ID.). */
+    public List<Map<String, String>> qosRules() throws IOException, ZteException {
+        view("qosType");
+        return Xml.instances(data("qos_type_m.lua"), "OBJ_QOSQC_ID");
+    }
+
+    private static final String[] QC_FIELDS = {"Enable", "_OBJ_InstID", "Alias", "Order", "AllInterface", "DevIn",
+            "MACSrc", "MACDest", "VlanPrio", "VlanID", "L2Protocol", "IPSrc", "IPSrcMask", "IPDest", "IPDestMask",
+            "DSCPCheck", "L3ProtocolList", "VlanPrioMark", "DscpMark", "TrafficClass"};
+
+    private String qcBody(String action, Map<String, String> r) {
+        StringBuilder b = new StringBuilder("IF_ACTION=").append(action);
+        for (String f : QC_FIELDS) {
+            String v = r.get(f);
+            b.append("&OBJ_QOSQC_ID.").append(f).append('=').append(enc(v == null ? "" : v));
+        }
+        return b.toString();
+    }
+
+    /** Põe o que o aparelho envia na fila 1 (a mais alta) e liga o QoS se estiver desligado. */
+    public void prioritize(String mac, String name) throws IOException, ZteException {
+        String m = mac.toLowerCase(java.util.Locale.US);
+        for (Map<String, String> r : qosRules()) {
+            if (m.equalsIgnoreCase(r.get("MACSrc"))) { removeQosRule(r); break; }
+        }
+        String alias = ("Prio " + (name == null ? "" : name)).replaceAll("[^A-Za-z0-9 _.-]", "").trim();
+        if (alias.length() > 21) alias = alias.substring(0, 21).trim();
+        if (alias.length() < 1) alias = "Prio";
+        Map<String, String> r = new LinkedHashMap<>();
+        r.put("Enable", "1"); r.put("_OBJ_InstID", "-1"); r.put("Alias", alias); r.put("Order", "");
+        r.put("AllInterface", "0"); r.put("DevIn", "LAN"); r.put("MACSrc", m); r.put("MACDest", "");
+        r.put("VlanPrio", "-1"); r.put("VlanPrioMark", "-1"); r.put("DscpMark", "-1"); r.put("TrafficClass", "1");
+        String t = view("qosType");
+        requireOk(post("qos_type_m.lua", qcBody("Apply", r), t), "Criar prioridade");
+        if (!qosEnabled()) setQos(true);
+    }
+
+    public void removeQosRule(Map<String, String> r) throws IOException, ZteException {
+        String t = view("qosType");
+        requireOk(post("qos_type_m.lua", qcBody("Delete", r), t), "Remover prioridade");
+    }
+
     // ---------------------------------------------------------- REINICIAR
 
     public void reboot() throws IOException, ZteException {
