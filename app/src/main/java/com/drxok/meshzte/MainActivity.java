@@ -68,6 +68,10 @@ public class MainActivity extends Activity {
     private List<ZteClient.Ssid> lastSsids;
     private boolean showDisabled = false;
     private boolean channelScreen = false;
+    private String mapScreen = null; // "" = lista de mapas, id = mapa aberto
+    private static final int REQ_PLAN = 50;
+    private String planForMap = null;
+    private boolean measuring = false;
     private ChannelData chData;
     private ChannelAdvisor.Result lastScan;
     private boolean scanDone;
@@ -191,6 +195,9 @@ public class MainActivity extends Activity {
         super.onRestart();
         if (client != null && content != null) {
             if (channelScreen) openChannelScan();
+            else if (mapScreen != null) {
+                if (mapScreen.isEmpty()) openMaps(); else openMap(mapScreen);
+            }
             else showTab(currentTab);
         }
     }
@@ -456,6 +463,7 @@ public class MainActivity extends Activity {
 
     private void showTab(int i) {
         channelScreen = false;
+        mapScreen = null;
         if (i != currentTab) selectedMac = null;
         currentTab = i;
         buildNav();
@@ -592,6 +600,9 @@ public class MainActivity extends Activity {
             // ---- onde estou conectado
             View me = whereAmI(d.clients, d.nodes);
             if (me != null) content.addView(me);
+            TextView mapBtn = Ui.button(this, "Mapa de sinal da casa", Ui.TONAL, 24, R.drawable.ic_map);
+            mapBtn.setOnClickListener(v -> openMaps());
+            content.addView(mapBtn, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 10));
 
             // ---- consumo
             content.addView(consumoCard());
@@ -1378,6 +1389,9 @@ public class MainActivity extends Activity {
             TextView scanBtn = Ui.button(this, "Encontrar o melhor canal", Ui.TONAL, 24, R.drawable.ic_radar);
             scanBtn.setOnClickListener(v -> openChannelScan());
             content.addView(scanBtn, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 10));
+            TextView mapBtn2 = Ui.button(this, "Mapa de sinal da casa", Ui.TONAL, 24, R.drawable.ic_map);
+            mapBtn2.setOnClickListener(v -> openMaps());
+            content.addView(mapBtn2, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 10));
 
             // ---- hora
             LinearLayout ntp = Ui.card(this, Ui.S1, 32, 18);
@@ -1687,6 +1701,431 @@ public class MainActivity extends Activity {
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 43);
         }
+    }
+
+    // ================================================================= MAPA DE SINAL
+
+    private View simpleBack(String caption, String title, Runnable back) {
+        FrameLayout b = Ui.iconButton(this, R.drawable.ic_back, Ui.S2, Ui.ON, 52, 26, "Voltar");
+        b.setOnClickListener(v -> back.run());
+        LinearLayout h = Ui.header(this, caption, title, null);
+        h.addView(b, 0);
+        h.addView(new View(this), 1, new LinearLayout.LayoutParams(Ui.dp(this, 14), 1));
+        return h;
+    }
+
+    private void openMaps() {
+        mapScreen = "";
+        channelScreen = false;
+        buildNav();
+        content.removeAllViews();
+        scroll.scrollTo(0, 0);
+        content.addView(simpleBack("Wi-Fi da casa", "Mapa de sinal", () -> showTab(currentTab)));
+        List<SignalMaps.Map> maps = SignalMaps.load(this);
+
+        LinearLayout intro = Ui.card(this, Ui.PRI_C, 32, 18);
+        intro.addView(Ui.text(this, "Ande pela casa e meça", 20, Ui.ON_PRI_C, 750));
+        TextView it = Ui.text(this, "Use uma foto da planta (pode ser um desenho no papel) ou uma grade. "
+                + "Em cada lugar, toque no desenho onde você está: o app mede o sinal por uns 5 segundos. "
+                + "Faça 2 ou 3 medições por cômodo.", 13.5f, Ui.alpha(Ui.ON_PRI_C, .9f), 400);
+        it.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 14));
+        intro.addView(it);
+        TextView nb = Ui.button(this, "Novo mapa", Ui.ON_HERO, 26, R.drawable.ic_plus);
+        nb.setOnClickListener(v -> newMapDialog(null));
+        intro.addView(nb, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 0));
+        content.addView(intro);
+
+        if (!maps.isEmpty()) {
+            content.addView(Ui.groupLabel(this, "Seus mapas"));
+            List<View> rows = new ArrayList<>();
+            for (int i = maps.size() - 1; i >= 0; i--) {
+                SignalMaps.Map m = maps.get(i);
+                int worst = 0;
+                for (SignalMaps.Point p : m.points) worst = Math.min(worst, p.rssi);
+                String sub = new java.text.SimpleDateFormat("dd/MM HH:mm", Locale.US).format(new java.util.Date(m.created))
+                        + " · " + m.points.size() + (m.points.size() == 1 ? " ponto" : " pontos")
+                        + (m.points.isEmpty() ? "" : " · pior " + worst + " dBm");
+                View trailing = m.points.isEmpty() ? null
+                        : Ui.smallChip(this, SignalMaps.quality(worst), Ui.S3, SignalMaps.color(worst));
+                LinearLayout row = Ui.listRow(this, initial(m.name), true, Ui.SEC_C, Ui.ON_SEC_C, m.name, sub, trailing);
+                row.setOnClickListener(v -> openMap(m.id));
+                row.setOnLongClickListener(v -> {
+                    show(dialog("Apagar \"" + m.name + "\"?")
+                            .setPositiveButton("Apagar", (dd, w) -> {
+                                List<SignalMaps.Map> all = SignalMaps.load(this);
+                                SignalMaps.Map x = SignalMaps.find(all, m.id);
+                                if (x != null) {
+                                    all.remove(x);
+                                    if (!x.img.isEmpty()) new java.io.File(getFilesDir(), x.img).delete();
+                                    SignalMaps.save(this, all);
+                                }
+                                openMaps();
+                            })
+                            .setNegativeButton("Cancelar", null));
+                    return true;
+                });
+                rows.add(row);
+            }
+            content.addView(Ui.group(this, rows, Ui.S1));
+            TextView hint = Ui.text(this, "Segure o dedo num mapa para apagar.", 12.5f, Ui.OUTLINE, 400);
+            hint.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), 0, 0);
+            content.addView(hint);
+        }
+    }
+
+    /** copyFrom != null: cria um mapa novo com a mesma planta (para comparar antes/depois). */
+    private void newMapDialog(SignalMaps.Map copyFrom) {
+        LinearLayout box = dialogBox();
+        box.addView(Ui.fieldLabel(this, "Nome do mapa"));
+        String sug = copyFrom != null ? copyFrom.name + " (depois)"
+                : "Casa " + new java.text.SimpleDateFormat("dd/MM", Locale.US).format(new java.util.Date());
+        EditText name = Ui.input(this, "Ex.: Casa", sug, false);
+        box.addView(name);
+        AlertDialog.Builder b = dialog(copyFrom != null ? "Novo mapa com a mesma planta" : "Novo mapa").setView(box);
+        if (copyFrom != null) {
+            b.setPositiveButton("Criar", (dd, w) -> {
+                String id = createMap(name.getText().toString().trim(), "");
+                List<SignalMaps.Map> all = SignalMaps.load(this);
+                SignalMaps.Map nm = SignalMaps.find(all, id);
+                if (nm != null && !copyFrom.img.isEmpty()) {
+                    try {
+                        java.io.File src = new java.io.File(getFilesDir(), copyFrom.img);
+                        String dst = "planta_" + id + ".jpg";
+                        java.nio.file.Files.copy(src.toPath(), new java.io.File(getFilesDir(), dst).toPath());
+                        nm.img = dst;
+                        SignalMaps.save(this, all);
+                    } catch (Exception ignored) { }
+                }
+                openMap(id);
+            });
+        } else {
+            b.setPositiveButton("Usar foto da planta", (dd, w) -> {
+                String id = createMap(name.getText().toString().trim(), "");
+                pickPlan(id);
+            });
+            b.setNeutralButton("Grade em branco", (dd, w) -> openMap(createMap(name.getText().toString().trim(), "")));
+        }
+        b.setNegativeButton("Cancelar", null);
+        show(b);
+    }
+
+    private String createMap(String name, String img) {
+        List<SignalMaps.Map> all = SignalMaps.load(this);
+        SignalMaps.Map m = new SignalMaps.Map();
+        m.id = Long.toString(System.currentTimeMillis(), 36);
+        m.name = name.isEmpty() ? "Casa" : name;
+        m.img = img;
+        m.created = System.currentTimeMillis();
+        all.add(m);
+        SignalMaps.save(this, all);
+        return m.id;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void pickPlan(String mapId) {
+        planForMap = mapId;
+        mapScreen = mapId;
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType("image/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        try {
+            startActivityForResult(Intent.createChooser(i, "Foto da planta"), REQ_PLAN);
+        } catch (Exception e) {
+            error("Não achei um app de galeria para escolher a foto.");
+            openMap(mapId);
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != REQ_PLAN || planForMap == null) return;
+        String id = planForMap;
+        planForMap = null;
+        if (result == RESULT_OK && data != null && data.getData() != null) {
+            try {
+                String img = SignalMaps.importImage(this, data.getData(), id + "_" + System.currentTimeMillis());
+                List<SignalMaps.Map> all = SignalMaps.load(this);
+                SignalMaps.Map m = SignalMaps.find(all, id);
+                if (m != null) {
+                    if (!m.img.isEmpty()) new java.io.File(getFilesDir(), m.img).delete();
+                    m.img = img;
+                    SignalMaps.save(this, all);
+                }
+            } catch (Exception e) {
+                toast("Não consegui abrir a imagem: " + e.getMessage());
+            }
+        }
+        mapScreen = id;
+        ui.post(() -> openMap(id));
+    }
+
+    private void openMap(String id) {
+        List<SignalMaps.Map> all = SignalMaps.load(this);
+        SignalMaps.Map m = SignalMaps.find(all, id);
+        if (m == null) {
+            openMaps();
+            return;
+        }
+        mapScreen = id;
+        channelScreen = false;
+        buildNav();
+        int keepScroll = scroll.getScrollY();
+        content.removeAllViews();
+        content.addView(simpleBack("Mapa de sinal", m.name, this::openMaps));
+
+        TextView how = Ui.text(this, m.points.isEmpty()
+                ? "Vá até um cômodo, toque no desenho onde você está e espere a medição."
+                : "Toque no desenho para medir outro lugar. Segure o dedo num ponto para apagar.", 13.5f, Ui.ONV, 400);
+        how.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), Ui.dp(this, 10));
+        content.addView(how);
+
+        HeatMapView hv = new HeatMapView(this);
+        hv.setData(SignalMaps.loadImage(this, m.img), m.points);
+        content.addView(hv, new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
+        hv.setOnTap((x, y) -> {
+            if (measuring) return;
+            hv.setPending(x, y);
+            measure(m.id, x, y, hv);
+        });
+        hv.setOnLongPoint(idx -> show(dialog("Apagar este ponto?")
+                .setMessage(pointText(m.points.get(idx)))
+                .setPositiveButton("Apagar", (dd, w) -> {
+                    List<SignalMaps.Map> a2 = SignalMaps.load(this);
+                    SignalMaps.Map m2 = SignalMaps.find(a2, m.id);
+                    if (m2 != null && idx < m2.points.size()) {
+                        m2.points.remove(idx);
+                        SignalMaps.save(this, a2);
+                    }
+                    openMap(m.id);
+                })
+                .setNegativeButton("Cancelar", null)));
+
+        LinearLayout legend = Ui.hbox(this);
+        legend.setPadding(Ui.dp(this, 4), Ui.dp(this, 10), 0, 0);
+        int[][] lg = {{-55, 0}, {-65, 0}, {-72, 0}, {-82, 0}};
+        String[] ln = {"ótimo", "bom", "regular", "fraco"};
+        for (int i = 0; i < lg.length; i++) {
+            TextView ch = Ui.smallChip(this, ln[i], HeatMapView.heatColor(lg[i][0]), Ui.BG);
+            legend.addView(ch, i == 0 ? new LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP) : gapLeft(6));
+        }
+        content.addView(legend);
+
+        LinearLayout btns = Ui.hbox(this);
+        btns.setPadding(0, Ui.dp(this, 12), 0, 0);
+        TextView plan = Ui.button(this, m.img.isEmpty() ? "Usar foto da planta" : "Trocar planta", Ui.OUTLINED, 20, 0);
+        plan.setOnClickListener(v -> pickPlan(m.id));
+        TextView again = Ui.button(this, "Medir de novo (cópia)", Ui.TONAL, 20, 0);
+        again.setOnClickListener(v -> newMapDialog(m));
+        btns.addView(plan, Ui.weighted(this, 48, 1, 0));
+        btns.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
+        btns.addView(again, Ui.weighted(this, 48, 1, 0));
+        content.addView(btns);
+
+        // ---- resumo por cômodo (do pior para o melhor)
+        if (!m.points.isEmpty()) {
+            Map<String, List<SignalMaps.Point>> byRoom = new LinkedHashMap<>();
+            for (SignalMaps.Point p : m.points) {
+                String k = p.label == null || p.label.isEmpty() ? "Sem nome" : p.label;
+                if (!byRoom.containsKey(k)) byRoom.put(k, new ArrayList<>());
+                byRoom.get(k).add(p);
+            }
+            List<Map.Entry<String, List<SignalMaps.Point>>> rooms = new ArrayList<>(byRoom.entrySet());
+            Collections.sort(rooms, (a, b) -> Integer.compare(avg(a.getValue()), avg(b.getValue())));
+            content.addView(Ui.groupLabel(this, "Cômodos, do pior para o melhor"));
+            for (Map.Entry<String, List<SignalMaps.Point>> e : rooms) content.addView(roomCard(e.getKey(), e.getValue()));
+        }
+        scroll.post(() -> scroll.scrollTo(0, keepScroll));
+    }
+
+    private static int avg(List<SignalMaps.Point> ps) {
+        int s = 0;
+        for (SignalMaps.Point p : ps) s += p.rssi;
+        return ps.isEmpty() ? -100 : Math.round(s / (float) ps.size());
+    }
+
+    private String pointText(SignalMaps.Point p) {
+        return (p.label.isEmpty() ? "" : p.label + "\n") + p.rssi + " dBm · " + SignalMaps.quality(p.rssi)
+                + (p.node.isEmpty() ? "" : "\nLigado em " + p.node) + (p.band.isEmpty() ? "" : " · " + p.band)
+                + (p.link > 0 ? "\nLink " + p.link + " Mbps" : "");
+    }
+
+    private View roomCard(String room, List<SignalMaps.Point> ps) {
+        int a = avg(ps);
+        SignalMaps.Point worst = ps.get(0);
+        for (SignalMaps.Point p : ps) if (p.rssi < worst.rssi) worst = p;
+        Map<String, Integer> nodes = new LinkedHashMap<>();
+        int n24 = 0, link = 0;
+        for (SignalMaps.Point p : ps) {
+            if (!p.node.isEmpty()) nodes.put(p.node, nodes.containsKey(p.node) ? nodes.get(p.node) + 1 : 1);
+            if (p.band.startsWith("2.4")) n24++;
+            link += p.link;
+        }
+        link = ps.isEmpty() ? 0 : link / ps.size();
+        String node = "";
+        int bestN = 0;
+        for (Map.Entry<String, Integer> e : nodes.entrySet()) if (e.getValue() > bestN) { bestN = e.getValue(); node = e.getKey(); }
+
+        LinearLayout card = Ui.card(this, Ui.S1, 28, 16);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP);
+        lp.bottomMargin = Ui.dp(this, 8);
+        card.setLayoutParams(lp);
+        LinearLayout head = Ui.hbox(this);
+        head.addView(Ui.oneLine(Ui.text(this, room, 17, Ui.ON, 700)), new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+        head.addView(Ui.smallChip(this, a + " dBm · " + SignalMaps.quality(a), HeatMapView.heatColor(a), Ui.BG));
+        card.addView(head);
+        String sub = ps.size() + (ps.size() == 1 ? " medição" : " medições")
+                + (node.isEmpty() ? "" : " · ligado em " + node)
+                + (n24 * 2 > ps.size() ? " · 2.4 GHz" : (ps.isEmpty() ? "" : " · 5 GHz"))
+                + (link > 0 ? " · link ~" + link + " Mbps" : "");
+        TextView st = Ui.text(this, sub, 13, Ui.ONV, 400);
+        st.setPadding(0, Ui.dp(this, 6), 0, 0);
+        card.addView(st);
+        String tip = tip(a, node, n24 * 2 > ps.size());
+        if (tip != null) {
+            TextView tt = Ui.text(this, tip, 13, a < -75 ? Ui.ON_TER_C : Ui.ONV, 500);
+            tt.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+            tt.setBackground(Ui.round(this, a < -75 ? Ui.TER_C : Ui.S2, 16));
+            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP);
+            tp.topMargin = Ui.dp(this, 10);
+            card.addView(tt, tp);
+        }
+        return card;
+    }
+
+    private static String tip(int rssi, String node, boolean mostly24) {
+        boolean cozinha = node.toLowerCase(Locale.US).contains("cozinha");
+        if (rssi >= -60) return null;
+        if (rssi >= -67) return "Bom para tudo, inclusive vídeo e jogos.";
+        StringBuilder sb = new StringBuilder();
+        if (rssi >= -75) sb.append("Dá para navegar, mas vídeo em alta e jogos podem travar. ");
+        else sb.append("Sinal fraco: aqui o Wi-Fi tende a cair e ficar lento. ");
+        if (mostly24) sb.append("O celular está no 2.4 GHz, sinal de que o 5 GHz não chega bem. ");
+        if (!node.isEmpty()) sb.append("Um ponto do mesh mais perto (ou o ").append(node).append(" mais para este lado) resolve. ");
+        if (cozinha) sb.append("Lembre que a Cozinha está com o cabo a 100 Mbps.");
+        return sb.toString().trim();
+    }
+
+    /** Lê o sinal do celular por ~5 s, descobre o ponto do mesh e salva. */
+    @SuppressWarnings("deprecation")
+    private void measure(String mapId, float x, float y, HeatMapView hv) {
+        android.net.wifi.WifiManager wm = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+        if (wm == null || !wm.isWifiEnabled()) {
+            hv.setPending(-1, -1);
+            error("Ligue o Wi-Fi do celular e conecte na rede de casa.");
+            return;
+        }
+        measuring = true;
+        setBusy(true);
+        final int samples = 5;
+        final int[] sum = {0}, cnt = {0}, linkSum = {0}, freq = {0};
+        AlertDialog prog = show(dialog("Medindo…").setMessage("Fique parado aqui uns 5 segundos.").setCancelable(false));
+        Runnable[] tick = new Runnable[1];
+        tick[0] = () -> {
+            try {
+                android.net.wifi.WifiInfo wi = wm.getConnectionInfo();
+                int r = wi.getRssi();
+                if (r > -127 && r < 0) {
+                    sum[0] += r;
+                    cnt[0]++;
+                    linkSum[0] += Math.max(0, wi.getLinkSpeed());
+                    freq[0] = wi.getFrequency();
+                }
+            } catch (Exception ignored) { }
+            if (cnt[0] < samples && System.currentTimeMillis() - startMs[0] < 8000) {
+                ui.postDelayed(tick[0], 1000);
+                return;
+            }
+            prog.dismiss();
+            if (cnt[0] == 0) {
+                measuring = false;
+                setBusy(false);
+                hv.setPending(-1, -1);
+                error("Não consegui ler o sinal. O celular está conectado no Wi-Fi?");
+                return;
+            }
+            final int rssi = Math.round(sum[0] / (float) cnt[0]);
+            final int link = linkSum[0] / cnt[0];
+            final String band = freq[0] >= 5900 ? "6 GHz" : (freq[0] >= 4900 ? "5 GHz" : "2.4 GHz");
+            final ZteClient cl = client;
+            bg.execute(() -> {
+                String node = "";
+                try {
+                    if (cl != null) {
+                        if (!cl.isLoggedIn()) cl.login();
+                        String clients, nodes;
+                        try {
+                            clients = cl.clientsJson();
+                            nodes = cl.meshNodesJson();
+                        } catch (ZteClient.SessionExpired e) {
+                            cl.login();
+                            clients = cl.clientsJson();
+                            nodes = cl.meshNodesJson();
+                        }
+                        String ip = myIp();
+                        Map<String, String> names = new HashMap<>();
+                        for (JSONObject n : instances(new JSONObject(nodes).getJSONObject("apData"))) {
+                            names.put(n.optString("instID"), n.optString("DeviceName").replace("ZTE:", ""));
+                        }
+                        for (JSONObject c : instances(new JSONObject(clients).getJSONObject("clientsData"))) {
+                            if (ip != null && ip.equals(c.optString("IpAddr"))) {
+                                String nn = names.get(c.optString("parent"));
+                                node = nn != null ? nn : c.optString("parent");
+                            }
+                        }
+                    }
+                } catch (Exception ignored) { }
+                final String fnode = node;
+                ui.post(() -> {
+                    measuring = false;
+                    setBusy(false);
+                    askLabelAndSave(mapId, x, y, rssi, link, band, fnode);
+                });
+            });
+        };
+        startMs[0] = System.currentTimeMillis();
+        ui.post(tick[0]);
+    }
+
+    private final long[] startMs = {0};
+
+    private void askLabelAndSave(String mapId, float x, float y, int rssi, int link, String band, String node) {
+        LinearLayout box = dialogBox();
+        TextView res = Ui.text(this, rssi + " dBm · " + SignalMaps.quality(rssi)
+                + (node.isEmpty() ? "" : "\nLigado em " + node) + " · " + band
+                + (link > 0 ? " · link " + link + " Mbps" : ""), 15, SignalMaps.color(rssi), 650);
+        res.setPadding(Ui.dp(this, 6), 0, 0, Ui.dp(this, 12));
+        box.addView(res);
+        box.addView(Ui.fieldLabel(this, "Que lugar é este? (opcional)"));
+        String last = prefs.getString("map_last_label", "");
+        EditText lab = Ui.input(this, "Ex.: Quarto, Sala, Varanda", last, false);
+        box.addView(lab);
+        Runnable save = () -> {
+            String l = lab.getText().toString().trim();
+            prefs.edit().putString("map_last_label", l).apply();
+            List<SignalMaps.Map> all = SignalMaps.load(this);
+            SignalMaps.Map m = SignalMaps.find(all, mapId);
+            if (m != null) {
+                SignalMaps.Point p = new SignalMaps.Point();
+                p.x = x;
+                p.y = y;
+                p.rssi = rssi;
+                p.link = link;
+                p.band = band;
+                p.node = node;
+                p.label = l;
+                p.time = System.currentTimeMillis();
+                m.points.add(p);
+                SignalMaps.save(this, all);
+            }
+            openMap(mapId);
+        };
+        show(dialog("Medição pronta")
+                .setView(box)
+                .setCancelable(false)
+                .setPositiveButton("Salvar", (dd, w) -> save.run())
+                .setNegativeButton("Descartar", (dd, w) -> openMap(mapId)));
     }
 
     // ================================================================= MELHOR CANAL
