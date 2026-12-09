@@ -671,6 +671,24 @@ public class ZteClient {
         requireOk(post("sntp_m.lua", b.toString(), t), "Salvar hora");
     }
 
+    // ---------------------------------------------------------- DIRECIONAMENTO DE BANDA
+
+    /** true = ligado. */
+    public boolean bandSteering() throws IOException, ZteException {
+        view("wlanbandsteer");
+        Map<String, String> m = Xml.first(data("wlan_band_steering_lua.lua"), "OBJ_WLANBANDSTEER_ID");
+        return "1".equals(m.get("BandSteering"));
+    }
+
+    public void setBandSteering(boolean on) throws IOException, ZteException {
+        String t = view("wlanbandsteer");
+        Map<String, String> m = Xml.first(data("wlan_band_steering_lua.lua"), "OBJ_WLANBANDSTEER_ID");
+        String inst = m.get("_InstID") == null ? "IGD" : m.get("_InstID");
+        String body = "IF_ACTION=Apply&_InstID=" + enc(inst) + "&InternalHost=&BandSteering=" + (on ? "1" : "0")
+                + "&Btn_cancel_WlanBandSteer=&Btn_apply_WlanBandSteer=";
+        requireOk(post("wlan_band_steering_lua.lua", body, t), "Direcionamento de banda");
+    }
+
     // ---------------------------------------------------------- REINICIAR
 
     public void reboot() throws IOException, ZteException {

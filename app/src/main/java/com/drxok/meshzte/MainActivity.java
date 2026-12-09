@@ -67,6 +67,7 @@ public class MainActivity extends Activity {
     private String selectedMac = null;
     private List<ZteClient.Ssid> lastSsids;
     private boolean showDisabled = false;
+    private volatile int bandSteer = -1; // -1 desconhecido, 0 desligado, 1 ligado
     private boolean channelScreen = false;
     private String mapScreen = null; // "" = lista de mapas, id = mapa aberto
     private static final int REQ_PLAN = 50;
@@ -1055,7 +1056,17 @@ public class MainActivity extends Activity {
 
     private void loadWifi() {
         content.addView(Ui.header(this, "Carregando…", "Wi-Fi", null));
-        run(() -> client.ssids(), list -> {
+        run(() -> {
+            List<ZteClient.Ssid> l = client.ssids();
+            try {
+                bandSteer = client.bandSteering() ? 1 : 0;
+            } catch (ZteClient.SessionExpired e) {
+                throw e;
+            } catch (Exception e) {
+                bandSteer = -1;
+            }
+            return l;
+        }, list -> {
             lastSsids = list;
             if (currentTab == 2) renderWifi();
         });
@@ -1078,6 +1089,33 @@ public class MainActivity extends Activity {
             else disabled.add(s);
         }
         content.addView(heroWifi(main));
+
+        // direcionamento de banda
+        if (bandSteer >= 0) {
+            boolean on = bandSteer == 1;
+            FrameLayout tg = Ui.toggle(this, on);
+            LinearLayout row = Ui.listRow(this, null, false, 0, 0, "Direcionamento de banda",
+                    on ? "Ligado: o mesh empurra os aparelhos para o 5 GHz quando o sinal é bom"
+                       : "Desligado: cada aparelho escolhe a faixa sozinho", tg);
+            row.setOnClickListener(v -> show(dialog(on ? "Desligar o direcionamento?" : "Ligar o direcionamento?")
+                    .setMessage(on
+                            ? "Os aparelhos passam a escolher sozinhos entre 2.4 e 5 GHz. O Wi-Fi pode piscar por alguns segundos."
+                            : "O mesh passa a empurrar os aparelhos para o 5 GHz quando o sinal permite. "
+                            + "A rede de 5 GHz fica com o mesmo nome e senha da de 2.4 GHz. O Wi-Fi pode piscar por alguns segundos.")
+                    .setPositiveButton(on ? "Desligar" : "Ligar", (dd, w) -> run(() -> {
+                        client.setBandSteering(!on);
+                        return client.bandSteering();
+                    }, now -> {
+                        bandSteer = now ? 1 : 0;
+                        toast(now ? "Direcionamento ligado" : "Direcionamento desligado");
+                        renderWifi();
+                    }))
+                    .setNegativeButton("Cancelar", null)));
+            List<View> one = new ArrayList<>();
+            one.add(row);
+            LinearLayout g = Ui.group(this, one, Ui.S1);
+            content.addView(g, Ui.lp(this, Ui.MATCH, Ui.WRAP, 12));
+        }
 
         if (!others.isEmpty()) {
             content.addView(Ui.groupLabel(this, "Outras redes"));
