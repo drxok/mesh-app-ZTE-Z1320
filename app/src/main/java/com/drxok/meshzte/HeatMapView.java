@@ -30,6 +30,9 @@ class HeatMapView extends View {
     private OnPoint onLong, onPointTap;
     private final GestureDetector gd;
     private float pending = -1, pendingY = -1;
+    private final List<SignalMaps.Node> nodes = new ArrayList<>();
+    private OnPoint onNodeTap;
+    private boolean placing = false;
 
     HeatMapView(Context c) {
         super(c);
@@ -39,7 +42,14 @@ class HeatMapView extends View {
             @Override public boolean onDown(MotionEvent e) { return true; }
 
             @Override public boolean onSingleTapUp(MotionEvent e) {
-                int hit = nearest(e.getX(), e.getY());
+                if (!placing) {
+                    int nh = nearestNode(e.getX(), e.getY());
+                    if (nh >= 0 && onNodeTap != null) {
+                        onNodeTap.point(nh);
+                        return true;
+                    }
+                }
+                int hit = placing ? -1 : nearest(e.getX(), e.getY());
                 if (hit >= 0 && onPointTap != null) {
                     onPointTap.point(hit);
                     return true;
@@ -59,6 +69,31 @@ class HeatMapView extends View {
     void setOnTap(OnTap t) { onTap = t; }
     void setOnLongPoint(OnPoint p) { onLong = p; }
     void setOnPointTap(OnPoint p) { onPointTap = p; }
+    void setOnNodeTap(OnPoint p) { onNodeTap = p; }
+
+    void setNodes(List<SignalMaps.Node> list) {
+        nodes.clear();
+        if (list != null) nodes.addAll(list);
+        invalidate();
+    }
+
+    /** No modo "posicionar", o toque só devolve a posição (não abre pontos). */
+    void setPlacing(boolean on) {
+        placing = on;
+        invalidate();
+    }
+
+    private int nearestNode(float tx, float ty) {
+        float best = Ui.dp(getContext(), 24);
+        int idx = -1;
+        for (int i = 0; i < nodes.size(); i++) {
+            SignalMaps.Node n = nodes.get(i);
+            float x = area.left + n.x * area.width(), y = area.top + n.y * area.height();
+            float d = (float) Math.hypot(x - tx, y - ty);
+            if (d < best) { best = d; idx = i; }
+        }
+        return idx;
+    }
 
     void setData(Bitmap plan, List<SignalMaps.Point> points) {
         this.plan = plan;
@@ -202,6 +237,44 @@ class HeatMapView extends View {
             cv.drawRoundRect(lb, Ui.dp(c, 8), Ui.dp(c, 8), paint);
             text.setColor(Color.WHITE);
             cv.drawText(lab, x, lb.bottom - Ui.dp(c, 4.5f), text);
+        }
+        // pontos do mesh
+        float s2 = Ui.dp(c, 15);
+        for (SignalMaps.Node n : nodes) {
+            float x = area.left + n.x * area.width(), y = area.top + n.y * area.height();
+            RectF box = new RectF(x - s2, y - s2, x + s2, y + s2);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(Ui.PRI);
+            cv.drawRoundRect(box, Ui.dp(c, 9), Ui.dp(c, 9), paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Ui.dp(c, 2.5f));
+            paint.setColor(Color.parseColor("#0F1514"));
+            cv.drawRoundRect(box, Ui.dp(c, 9), Ui.dp(c, 9), paint);
+            // símbolo de Wi-Fi (3 arcos + ponto)
+            paint.setColor(Ui.ON_PRI);
+            paint.setStrokeWidth(Ui.dp(c, 1.8f));
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            float cy = y + Ui.dp(c, 5);
+            for (int k = 1; k <= 3; k++) {
+                float rr = Ui.dp(c, 3.2f) * k;
+                cv.drawArc(new RectF(x - rr, cy - rr, x + rr, cy + rr), 225, 90, false, paint);
+            }
+            paint.setStyle(Paint.Style.FILL);
+            cv.drawCircle(x, cy, Ui.dp(c, 1.6f), paint);
+            String lab = n.name;
+            float tw = text.measureText(lab) + Ui.dp(c, 12);
+            paint.setColor(Ui.PRI_C);
+            RectF lb = new RectF(x - tw / 2, y - s2 - Ui.dp(c, 20), x + tw / 2, y - s2 - Ui.dp(c, 3));
+            cv.drawRoundRect(lb, Ui.dp(c, 8), Ui.dp(c, 8), paint);
+            text.setColor(Ui.ON_PRI_C);
+            cv.drawText(lab, x, lb.bottom - Ui.dp(c, 4.5f), text);
+        }
+        if (placing) {
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Ui.dp(c, 3));
+            paint.setColor(Ui.PRI);
+            cv.drawRoundRect(new RectF(Ui.dp(c, 1.5f), Ui.dp(c, 1.5f), w - Ui.dp(c, 1.5f), h - Ui.dp(c, 1.5f)),
+                    r, r, paint);
         }
         if (pending >= 0) {
             float x = area.left + pending * area.width(), y = area.top + pendingY * area.height();

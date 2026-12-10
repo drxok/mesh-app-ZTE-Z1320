@@ -464,6 +464,7 @@ public class MainActivity extends Activity {
     }
 
     private void showTab(int i) {
+        placingNode = null;
         diagScreen = false;
         channelScreen = false;
         mapScreen = null;
@@ -2053,6 +2054,7 @@ public class MainActivity extends Activity {
     }
 
     private void openMaps() {
+        placingNode = null;
         mapScreen = "";
         channelScreen = false;
         buildNav();
@@ -2199,6 +2201,36 @@ public class MainActivity extends Activity {
         ui.post(() -> openMap(id));
     }
 
+    private String placingNode = null;
+
+    private void pickNodeToPlace(SignalMaps.Map m) {
+        run(() -> {
+            List<String> names = new ArrayList<>();
+            for (JSONObject n : instances(new JSONObject(client.meshNodesJson()).getJSONObject("apData"))) {
+                String nm = n.optString("DeviceName").replace("ZTE:", "").trim();
+                if (!nm.isEmpty() && !names.contains(nm)) names.add(nm);
+            }
+            return names;
+        }, names -> {
+            if (names.isEmpty()) {
+                toast("O mesh não devolveu os pontos");
+                return;
+            }
+            String[] items = new String[names.size()];
+            for (int i = 0; i < names.size(); i++) {
+                boolean placed = false;
+                for (SignalMaps.Node nd : m.nodes) if (nd.name.equals(names.get(i))) placed = true;
+                items[i] = names.get(i) + (placed ? "  ✓ no mapa" : "");
+            }
+            show(dialog("Qual Mesh?")
+                    .setItems(items, (dd, w) -> {
+                        placingNode = names.get(w);
+                        openMap(m.id);
+                    })
+                    .setNegativeButton("Cancelar", null));
+        });
+    }
+
     private void openMap(String id) {
         List<SignalMaps.Map> all = SignalMaps.load(this);
         SignalMaps.Map m = SignalMaps.find(all, id);
@@ -2221,8 +2253,53 @@ public class MainActivity extends Activity {
 
         HeatMapView hv = new HeatMapView(this);
         hv.setData(SignalMaps.loadImage(this, m.img), m.points);
+        hv.setNodes(m.nodes);
+        if (placingNode != null) {
+            hv.setPlacing(true);
+            how.setText("Toque no desenho onde fica o " + placingNode + ".");
+            how.setTextColor(Ui.PRI);
+        }
         content.addView(hv, new LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP));
+        hv.setOnNodeTap(idx -> {
+            SignalMaps.Node nd = m.nodes.get(idx);
+            show(dialog(nd.name)
+                    .setMessage("Ponto do mesh neste lugar da planta.")
+                    .setPositiveButton("Mover", (dd, w) -> {
+                        placingNode = nd.name;
+                        openMap(m.id);
+                    })
+                    .setNeutralButton("Tirar do mapa", (dd, w) -> {
+                        List<SignalMaps.Map> a2 = SignalMaps.load(this);
+                        SignalMaps.Map m2 = SignalMaps.find(a2, m.id);
+                        if (m2 != null) {
+                            for (int i = m2.nodes.size() - 1; i >= 0; i--) {
+                                if (m2.nodes.get(i).name.equals(nd.name)) m2.nodes.remove(i);
+                            }
+                            SignalMaps.save(this, a2);
+                        }
+                        openMap(m.id);
+                    })
+                    .setNegativeButton("Fechar", null));
+        });
         hv.setOnTap((x, y) -> {
+            if (placingNode != null) {
+                List<SignalMaps.Map> a2 = SignalMaps.load(this);
+                SignalMaps.Map m2 = SignalMaps.find(a2, m.id);
+                if (m2 != null) {
+                    for (int i = m2.nodes.size() - 1; i >= 0; i--) {
+                        if (m2.nodes.get(i).name.equals(placingNode)) m2.nodes.remove(i);
+                    }
+                    SignalMaps.Node nd = new SignalMaps.Node();
+                    nd.name = placingNode;
+                    nd.x = x;
+                    nd.y = y;
+                    m2.nodes.add(nd);
+                    SignalMaps.save(this, a2);
+                }
+                placingNode = null;
+                openMap(m.id);
+                return;
+            }
             if (measuring) return;
             hv.setPending(x, y);
             measure(m.id, x, y, hv);
@@ -2281,6 +2358,15 @@ public class MainActivity extends Activity {
         btns.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
         btns.addView(again, Ui.weighted(this, 48, 1, 0));
         content.addView(btns);
+        TextView meshBtn = Ui.button(this, placingNode != null ? "Cancelar posicionamento"
+                : m.nodes.isEmpty() ? "Marcar onde ficam os Mesh" : "Marcar outro Mesh", Ui.TONAL, 20, R.drawable.ic_wifi);
+        meshBtn.setOnClickListener(v -> {
+            if (placingNode != null) {
+                placingNode = null;
+                openMap(m.id);
+            } else pickNodeToPlace(m);
+        });
+        content.addView(meshBtn, Ui.lp(this, Ui.MATCH, Ui.dp(this, 48), 8));
 
         // ---- resumo por cômodo (do pior para o melhor)
         if (!m.points.isEmpty()) {

@@ -29,10 +29,17 @@ final class SignalMaps {
         long time;
     }
 
+    /** Onde fica cada ponto do mesh na planta. */
+    static class Node {
+        String name = "";
+        float x, y;
+    }
+
     static class Map {
         String id, name, img = "";
         long created;
         List<Point> points = new ArrayList<>();
+        List<Node> nodes = new ArrayList<>();
     }
 
     private SignalMaps() {}
@@ -75,6 +82,17 @@ final class SignalMaps {
                         m.points.add(pt);
                     }
                 }
+                JSONArray ns = o.optJSONArray("nodes");
+                if (ns != null) {
+                    for (int k = 0; k < ns.length(); k++) {
+                        JSONObject p = ns.getJSONObject(k);
+                        Node nd = new Node();
+                        nd.name = p.optString("name");
+                        nd.x = (float) p.optDouble("x");
+                        nd.y = (float) p.optDouble("y");
+                        m.nodes.add(nd);
+                    }
+                }
                 out.add(m);
             }
         } catch (Exception ignored) { }
@@ -104,6 +122,15 @@ final class SignalMaps {
                     ps.put(j);
                 }
                 o.put("points", ps);
+                JSONArray ns = new JSONArray();
+                for (Node nd : m.nodes) {
+                    JSONObject j = new JSONObject();
+                    j.put("name", nd.name);
+                    j.put("x", nd.x);
+                    j.put("y", nd.y);
+                    ns.put(j);
+                }
+                o.put("nodes", ns);
                 a.put(o);
             }
             try (FileOutputStream out = new FileOutputStream(file(c))) {
