@@ -463,6 +463,46 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---- velocidade em tempo real (contadores do cabo da internet)
+    private TextView liveView = null;
+    private long[] liveLast = null;
+    private long liveLastT = 0;
+    private boolean liveBusy = false;
+    private final Runnable liveTick = new Runnable() {
+        @Override public void run() {
+            if (liveView == null || !liveView.isAttachedToWindow() || !foreground) { liveView = null; return; }
+            if (!liveBusy && client != null && client.isLoggedIn()) {
+                liveBusy = true;
+                final ZteClient cl = client;
+                bg.execute(() -> {
+                    long[] b = null;
+                    try { b = cl.ethBytes(); } catch (Exception ignored) { }
+                    final long[] fb = b;
+                    final long now = System.currentTimeMillis();
+                    ui.post(() -> {
+                        liveBusy = false;
+                        if (fb == null || liveView == null) return;
+                        if (liveLast != null && now > liveLastT) {
+                            double sec = (now - liveLastT) / 1000.0;
+                            double dn = Math.max(0, fb[0] - liveLast[0]) * 8 / 1e6 / sec;
+                            double upv = Math.max(0, fb[1] - liveLast[1]) * 8 / 1e6 / sec;
+                            liveView.setText("Agora  ↓ " + fmtMbps(dn) + "   ↑ " + fmtMbps(upv) + " Mbps");
+                        }
+                        liveLast = fb;
+                        liveLastT = now;
+                    });
+                });
+            }
+            ui.postDelayed(this, 2000);
+        }
+    };
+
+    private void startLive() {
+        ui.removeCallbacks(liveTick);
+        liveLast = null;
+        ui.postDelayed(liveTick, 300);
+    }
+
     private void showTab(int i) {
         speedScreen = false;
         if (speedRun != null) { speedRun.cancel(); speedRun = null; }
@@ -530,6 +570,12 @@ public class MainActivity extends Activity {
                     : "Erro: " + nz(d.wan.get("ConnError")), 14, Ui.alpha(heroFg, .85f), 400);
             since.setPadding(0, Ui.dp(this, 4), 0, 0);
             tt.addView(since);
+            if (up) {
+                liveView = Ui.text(this, "Agora  ↓ …   ↑ …", 17, heroFg, 750);
+                liveView.setPadding(0, Ui.dp(this, 8), 0, 0);
+                tt.addView(liveView);
+                startLive();
+            }
             top.addView(tt, new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
             hero.addView(top);
 

@@ -332,6 +332,25 @@ public class ZteClient {
         return m;
     }
 
+    private boolean ethViewOk = false;
+
+    /** {recebidos, enviados} em bytes, para o medidor em tempo real (leve: só os contadores). */
+    public long[] ethBytes() throws IOException, ZteException {
+        if (!ethViewOk) { view("ethWanStatus"); ethViewOk = true; }
+        Map<String, String> eth;
+        try {
+            eth = Xml.first(data("eth_interface_status_lua.lua"), "OBJ_ETH_ID");
+        } catch (SessionExpired e) {
+            ethViewOk = false;
+            throw e;
+        }
+        if (eth.get("BytesReceived") == null) {
+            view("ethWanStatus");
+            eth = Xml.first(data("eth_interface_status_lua.lua"), "OBJ_ETH_ID");
+        }
+        return new long[]{Long.parseLong(eth.get("BytesReceived").trim()), Long.parseLong(eth.get("BytesSent").trim())};
+    }
+
     public Map<String, String> deviceInfo() throws IOException, ZteException {
         view("statusMgr");
         return Xml.first(data("devmgr_statusmgr_lua.lua"), "OBJ_DEVINFO_ID");
