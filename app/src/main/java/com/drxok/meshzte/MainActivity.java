@@ -1984,15 +1984,16 @@ public class MainActivity extends Activity {
         show(dialog(name).setItems(items, (dd, w) -> {
             if (w == 0) renameNode(name, mac);
             else if (ctrl) confirmReboot();
-            else confirmRebootNode(name, ip);
+            else confirmRebootNode(name, ip, mac);
         }).setNegativeButton("Fechar", null));
     }
 
     /** Reinicia um satélite entrando no painel dele (mesmo usuário e senha do principal). */
-    private String rebootSatellite(String ip) {
+    private String rebootSatellite(String ip, String key) {
         try {
             ZteClient sc = new ZteClient(ip);
-            sc.setCredentials(prefs.getString("user", ""), prefs.getString("pass", ""));
+            sc.setCredentials(prefs.getString("cu_" + key, prefs.getString("user", "")),
+                    prefs.getString("cp_" + key, prefs.getString("pass", "")));
             sc.login();
             sc.reboot();
             return null;
@@ -2003,17 +2004,52 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void confirmRebootNode(String name, String ip) {
+    /** O satélite tem usuário/senha próprios (etiqueta embaixo dele). */
+    private void askSatCreds(String name, String ip, String key) {
+        LinearLayout box = dialogBox();
+        TextView info = Ui.text(this, "Esse Mesh usa um usuário e senha diferentes do principal. Eles ficam na "
+                + "etiqueta embaixo dele (Usuário / Senha de acesso).", 14, Ui.ONV, 400);
+        info.setPadding(0, 0, 0, Ui.dp(this, 10));
+        box.addView(info);
+        box.addView(Ui.fieldLabel(this, "Usuário"));
+        EditText u = Ui.input(this, "admin", prefs.getString("cu_" + key, ""), false);
+        box.addView(u);
+        box.addView(Ui.fieldLabel(this, "Senha"));
+        EditText pw = Ui.input(this, "senha da etiqueta", "", true);
+        box.addView(pw);
+        show(dialog("Login do " + name)
+                .setView(box)
+                .setPositiveButton("Salvar e reiniciar", (dd, w) -> {
+                    prefs.edit().putString("cu_" + key, u.getText().toString().trim())
+                            .putString("cp_" + key, pw.getText().toString()).apply();
+                    setBusy(true);
+                    bg.execute(() -> {
+                        String err = rebootSatellite(ip, key);
+                        ui.post(() -> {
+                            setBusy(false);
+                            if (err != null && err.contains("invalid_user_pwd")) {
+                                toast("Usuário ou senha errados");
+                                askSatCreds(name, ip, key);
+                            } else if (err != null) error(name + " (" + ip + "): " + err);
+                            else toast(name + " reiniciando. Volta em uns 3 minutos.");
+                        });
+                    });
+                })
+                .setNegativeButton("Cancelar", null));
+    }
+
+    private void confirmRebootNode(String name, String ip, String key) {
         show(dialog("Reiniciar " + name + "?")
                 .setMessage("Só este ponto reinicia (uns 2 a 3 minutos). Quem estiver ligado nele passa "
                         + "para outro Mesh ou fica sem Wi-Fi até ele voltar.")
                 .setPositiveButton("Reiniciar", (dd, w) -> {
                     setBusy(true);
                     bg.execute(() -> {
-                        String err = rebootSatellite(ip);
+                        String err = rebootSatellite(ip, key);
                         ui.post(() -> {
                             setBusy(false);
-                            if (err != null) error(name + " (" + ip + "): " + err);
+                            if (err != null && err.contains("invalid_user_pwd")) askSatCreds(name, ip, key);
+                            else if (err != null) error(name + " (" + ip + "): " + err);
                             else toast(name + " reiniciando. Volta em uns 3 minutos.");
                         });
                     });
@@ -2026,7 +2062,7 @@ public class MainActivity extends Activity {
         try {
             for (JSONObject n : instances(new JSONObject(client.meshNodesCached()).getJSONObject("apData"))) {
                 if (!"controller".equals(n.optString("role")) && !n.optString("IpAddr").isEmpty())
-                    sats.add(new String[]{n.optString("DeviceName").replace("ZTE:", ""), n.optString("IpAddr")});
+                    sats.add(new String[]{n.optString("DeviceName").replace("ZTE:", ""), n.optString("IpAddr"), n.optString("MacAddr")});
             }
         } catch (Exception ignored) { }
         if (sats.isEmpty()) { confirmRebootMain(); return; }
@@ -2048,7 +2084,8 @@ public class MainActivity extends Activity {
                     bg.execute(() -> {
                         StringBuilder errs = new StringBuilder();
                         for (String[] sat : sats) {
-                            String e = rebootSatellite(sat[1]);
+                            String e = rebootSatellite(sat[1], sat[2]);
+                            if (e != null && e.contains("invalid_user_pwd")) e = "senha própria do satélite: reinicie ele sozinho uma vez para salvar";
                             if (e != null) errs.append("\n• ").append(sat[0]).append(": ").append(e);
                         }
                         try {
