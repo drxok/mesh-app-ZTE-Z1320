@@ -340,9 +340,15 @@ public class ZteClient {
     // ---------------------------------------------------------- TOPOLOGIA
 
     /** JSON {"apData":{...}} com os nós do mesh. */
+    private String lastNodes = null;
+
+    /** Última lista de pontos lida (sem ir na rede). */
+    public String meshNodesCached() { return lastNodes == null ? "{}" : lastNodes; }
+
     public String meshNodesJson() throws IOException, ZteException {
         view("mmTopology");
-        return data("topo_lua.lua&Action=GetALLAP");
+        lastNodes = data("topo_lua.lua&Action=GetALLAP");
+        return lastNodes;
     }
 
     /** JSON {"clientsData":{...}} com os aparelhos conectados. */

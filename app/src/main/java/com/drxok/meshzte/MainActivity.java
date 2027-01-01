@@ -578,7 +578,8 @@ public class MainActivity extends Activity {
                 LinearLayout row = Ui.listRow(this, initial(name), ctrl, ctrl ? Ui.PRI : Ui.SEC_C, ctrl ? Ui.ON_PRI : Ui.ON_SEC_C,
                         name, sub, trailing, chans.getChildCount() > 0 ? chans : null);
                 final String nodeMac = n.optString("MacAddr");
-                row.setOnClickListener(v -> renameNode(name, nodeMac));
+                final String nodeIp = n.optString("IpAddr");
+                row.setOnClickListener(v -> nodeMenu(name, nodeMac, nodeIp, ctrl));
                 rows.add(row);
             }
             if (!rows.isEmpty()) content.addView(Ui.group(this, rows, Ui.S1));
@@ -1978,7 +1979,101 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancelar", null));
     }
 
+    private void nodeMenu(String name, String mac, String ip, boolean ctrl) {
+        String[] items = {"Renomear", ctrl ? "Reiniciar o principal" : "Reiniciar este Mesh"};
+        show(dialog(name).setItems(items, (dd, w) -> {
+            if (w == 0) renameNode(name, mac);
+            else if (ctrl) confirmReboot();
+            else confirmRebootNode(name, ip);
+        }).setNegativeButton("Fechar", null));
+    }
+
+    /** Reinicia um satélite entrando no painel dele (mesmo usuário e senha do principal). */
+    private String rebootSatellite(String ip) {
+        try {
+            ZteClient sc = new ZteClient(ip);
+            sc.setCredentials(prefs.getString("user", ""), prefs.getString("pass", ""));
+            sc.login();
+            sc.reboot();
+            return null;
+        } catch (java.io.IOException e) {
+            return null; // a conexão cai no meio: é o reinício acontecendo
+        } catch (Exception e) {
+            return e.getMessage() == null ? "erro desconhecido" : e.getMessage();
+        }
+    }
+
+    private void confirmRebootNode(String name, String ip) {
+        show(dialog("Reiniciar " + name + "?")
+                .setMessage("Só este ponto reinicia (uns 2 a 3 minutos). Quem estiver ligado nele passa "
+                        + "para outro Mesh ou fica sem Wi-Fi até ele voltar.")
+                .setPositiveButton("Reiniciar", (dd, w) -> {
+                    setBusy(true);
+                    bg.execute(() -> {
+                        String err = rebootSatellite(ip);
+                        ui.post(() -> {
+                            setBusy(false);
+                            if (err != null) error(name + " (" + ip + "): " + err);
+                            else toast(name + " reiniciando. Volta em uns 3 minutos.");
+                        });
+                    });
+                })
+                .setNegativeButton("Cancelar", null));
+    }
+
     private void confirmReboot() {
+        List<String[]> sats = new ArrayList<>();
+        try {
+            for (JSONObject n : instances(new JSONObject(client.meshNodesCached()).getJSONObject("apData"))) {
+                if (!"controller".equals(n.optString("role")) && !n.optString("IpAddr").isEmpty())
+                    sats.add(new String[]{n.optString("DeviceName").replace("ZTE:", ""), n.optString("IpAddr")});
+            }
+        } catch (Exception ignored) { }
+        if (sats.isEmpty()) { confirmRebootMain(); return; }
+        show(dialog("Reiniciar")
+                .setItems(new String[]{"Só o principal", "Todos os Mesh (" + (sats.size() + 1) + ")"}, (dd, w) -> {
+                    if (w == 0) confirmRebootMain();
+                    else confirmRebootAll(sats);
+                })
+                .setNegativeButton("Cancelar", null));
+    }
+
+    private void confirmRebootAll(List<String[]> sats) {
+        show(dialog("Reiniciar todos?")
+                .setMessage("Reinicia os satélites e depois o principal. A internet e o Wi-Fi da casa toda "
+                        + "caem por uns 3 a 5 minutos.")
+                .setPositiveButton("Reiniciar todos", (dd, w) -> {
+                    setBusy(true);
+                    final ZteClient cl = client;
+                    bg.execute(() -> {
+                        StringBuilder errs = new StringBuilder();
+                        for (String[] sat : sats) {
+                            String e = rebootSatellite(sat[1]);
+                            if (e != null) errs.append("\n• ").append(sat[0]).append(": ").append(e);
+                        }
+                        try {
+                            if (!cl.isLoggedIn()) cl.login();
+                            try {
+                                cl.reboot();
+                            } catch (ZteClient.SessionExpired e) {
+                                cl.login();
+                                cl.reboot();
+                            }
+                        } catch (java.io.IOException ignored) {
+                        } catch (Exception e) {
+                            errs.append("\n• principal: ").append(e.getMessage());
+                        }
+                        ui.post(() -> {
+                            setBusy(false);
+                            if (errs.length() > 0) error("Alguns não reiniciaram:" + errs);
+                            else toast("Todos reiniciando. Volte em uns 5 minutos.");
+                        });
+                    });
+                })
+                .setNegativeButton("Cancelar", null));
+    }
+
+    private void confirmRebootMain() {
         show(dialog("Reiniciar o mesh?")
                 .setMessage("A internet e o Wi-Fi da casa toda caem por uns 3 a 5 minutos.")
                 .setPositiveButton("Reiniciar", (dd, w) -> {
