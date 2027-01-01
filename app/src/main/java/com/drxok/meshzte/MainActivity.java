@@ -195,7 +195,7 @@ public class MainActivity extends Activity {
     protected void onRestart() {
         super.onRestart();
         if (client != null && content != null) {
-            if (diagScreen) { /* mantém a tela e o resultado */ }
+            if (diagScreen || speedScreen) { /* mantém a tela e o resultado */ }
             else if (channelScreen) openChannelScan();
             else if (mapScreen != null) {
                 if (mapScreen.isEmpty()) openMaps(); else openMap(mapScreen);
@@ -464,6 +464,8 @@ public class MainActivity extends Activity {
     }
 
     private void showTab(int i) {
+        speedScreen = false;
+        if (speedRun != null) { speedRun.cancel(); speedRun = null; }
         placingNode = null;
         diagScreen = false;
         channelScreen = false;
@@ -605,6 +607,9 @@ public class MainActivity extends Activity {
             // ---- onde estou conectado
             View me = whereAmI(d.clients, d.nodes);
             if (me != null) content.addView(me);
+            TextView spBtn = Ui.button(this, "Medir velocidade", Ui.FILLED, 24, R.drawable.ic_radar);
+            spBtn.setOnClickListener(v -> openSpeed());
+            content.addView(spBtn, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 10));
             TextView mapBtn = Ui.button(this, "Mapa de sinal da casa", Ui.TONAL, 24, R.drawable.ic_map);
             mapBtn.setOnClickListener(v -> openMaps());
             content.addView(mapBtn, Ui.lp(this, Ui.MATCH, Ui.dp(this, 52), 10));
@@ -655,6 +660,8 @@ public class MainActivity extends Activity {
             return card;
         }
         String node = nodeNames.get(me.optString("parent"));
+        whereLabel = (node != null ? node : "?") + " · " + band(me.optString("AccessType"))
+                + (rssiOk(me) ? " · " + me.optString("Rssi") + " dBm" : "");
         TextView t = Ui.oneLine(Ui.text(this, node != null ? node : me.optString("parent"), 24, Ui.ON, 750));
         t.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
         card.addView(t);
@@ -1834,6 +1841,176 @@ public class MainActivity extends Activity {
     }
 
     // ================================================================= DIAGNÓSTICO
+
+    // ================================================================= VELOCIDADE
+
+    private boolean speedScreen = false;
+    private String whereLabel = null;
+    private com.drxok.meshzte.core.SpeedTest speedRun = null;
+
+    private void openSpeed() {
+        speedScreen = true;
+        diagScreen = false;
+        channelScreen = false;
+        mapScreen = null;
+        buildNav();
+        content.removeAllViews();
+        scroll.scrollTo(0, 0);
+        content.addView(simpleBack("Internet no seu celular", "Velocidade", () -> {
+            if (speedRun != null) speedRun.cancel();
+            showTab(0);
+        }));
+
+        LinearLayout hero = Ui.card(this, Ui.PRI_C, 32, 22);
+        hero.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView phase = Ui.text(this, "Pronto para medir", 15, Ui.ON_PRI_C, 500);
+        TextView big = Ui.text(this, "—", 64, Ui.ON_PRI_C, 850);
+        TextView unit = Ui.text(this, "Mbps", 16, Ui.ON_PRI_C, 500);
+        phase.setGravity(Gravity.CENTER);
+        big.setGravity(Gravity.CENTER);
+        unit.setGravity(Gravity.CENTER);
+        hero.addView(phase);
+        hero.addView(big);
+        hero.addView(unit);
+        TextView where = Ui.text(this, whereLabel != null ? "Conectado em " + whereLabel : "", 13, Ui.ON_PRI_C, 400);
+        where.setGravity(Gravity.CENTER);
+        where.setPadding(0, Ui.dp(this, 10), 0, 0);
+        hero.addView(where);
+        content.addView(hero);
+
+        LinearLayout row = Ui.hbox(this);
+        row.setPadding(0, Ui.dp(this, 10), 0, 0);
+        TextView[] vals = new TextView[3];
+        String[] labels = {"Ping", "Download", "Upload"};
+        for (int i = 0; i < 3; i++) {
+            LinearLayout c = Ui.card(this, Ui.S1, 24, 14);
+            c.addView(Ui.text(this, labels[i], 12.5f, Ui.ONV, 450));
+            vals[i] = Ui.text(this, "—", 20, Ui.ON, 750);
+            c.addView(vals[i]);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.WRAP, 1f);
+            if (i > 0) lp.leftMargin = Ui.dp(this, 8);
+            row.addView(c, lp);
+        }
+        content.addView(row);
+
+        TextView go = Ui.button(this, "Começar", Ui.FILLED, 26, 0);
+        content.addView(go, Ui.lp(this, Ui.MATCH, Ui.dp(this, 56), 14));
+        TextView note = Ui.text(this, "Mede a internet que chega no SEU celular agora (Wi-Fi + plano da Claro), "
+                + "usando os servidores da Cloudflare. Gasta uns 100 a 300 MB. Para comparar cômodos, meça em cada um.",
+                12.5f, Ui.OUTLINE, 400);
+        note.setPadding(Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6), 0);
+        content.addView(note);
+
+        content.addView(Ui.groupLabel(this, "Últimas medições"));
+        LinearLayout hist = Ui.card(this, Ui.S1, 28, 16);
+        content.addView(hist);
+        renderSpeedHist(hist);
+
+        go.setOnClickListener(v -> {
+            if (speedRun != null) {
+                speedRun.cancel();
+                return;
+            }
+            com.drxok.meshzte.core.SpeedTest st = new com.drxok.meshzte.core.SpeedTest();
+            speedRun = st;
+            go.setText("Parar");
+            for (TextView t : vals) t.setText("—");
+            big.setText("…");
+            final String w = whereLabel;
+            bg.execute(() -> {
+                com.drxok.meshzte.core.SpeedTest.Result r = null;
+                String err = null;
+                try {
+                    r = st.run(new com.drxok.meshzte.core.SpeedTest.Listener() {
+                        String cur = "";
+                        public void phase(String n) {
+                            cur = n;
+                            ui.post(() -> {
+                                phase.setText(n.equals("Ping") ? "Medindo o ping…" : n + "…");
+                                if (n.equals("Upload") && vals[1].getText().equals("—")) { }
+                            });
+                        }
+                        public void live(double mbps) {
+                            ui.post(() -> {
+                                big.setText(fmtMbps(mbps));
+                                if (cur.equals("Download")) vals[1].setText(fmtMbps(mbps));
+                                else if (cur.equals("Upload")) vals[2].setText(fmtMbps(mbps));
+                            });
+                        }
+                    });
+                } catch (Exception e) {
+                    err = e.getMessage();
+                }
+                final com.drxok.meshzte.core.SpeedTest.Result fr = r;
+                final String fe = err;
+                ui.post(() -> {
+                    speedRun = null;
+                    if (!speedScreen) return;
+                    go.setText("Medir de novo");
+                    if (fr == null) {
+                        phase.setText("Cancelado".equals(fe) ? "Cancelado" : "Falhou: " + (fe == null ? "sem internet?" : fe));
+                        big.setText("—");
+                        return;
+                    }
+                    vals[0].setText(fr.pingMs < 0 ? "—" : Math.round(fr.pingMs) + " ms");
+                    vals[1].setText(fmtMbps(fr.downMbps));
+                    vals[2].setText(fmtMbps(fr.upMbps));
+                    big.setText(fmtMbps(fr.downMbps));
+                    phase.setText("Download · jitter " + (fr.jitterMs < 0 ? "—" : Math.round(fr.jitterMs) + " ms"));
+                    saveSpeed(fr, w);
+                    renderSpeedHist(hist);
+                });
+            });
+        });
+    }
+
+    private static String fmtMbps(double v) {
+        if (v < 0) return "—";
+        return v >= 100 ? String.valueOf(Math.round(v)) : String.format(java.util.Locale.US, "%.1f", v);
+    }
+
+    private void saveSpeed(com.drxok.meshzte.core.SpeedTest.Result r, String where) {
+        try {
+            org.json.JSONArray a = new org.json.JSONArray(prefs.getString("speed_hist", "[]"));
+            JSONObject o = new JSONObject();
+            o.put("t", System.currentTimeMillis());
+            o.put("p", Math.round(r.pingMs));
+            o.put("d", Math.round(r.downMbps * 10) / 10.0);
+            o.put("u", Math.round(r.upMbps * 10) / 10.0);
+            o.put("w", where == null ? "" : where);
+            a.put(o);
+            while (a.length() > 30) a.remove(0);
+            prefs.edit().putString("speed_hist", a.toString()).apply();
+        } catch (Exception ignored) { }
+    }
+
+    private void renderSpeedHist(LinearLayout box) {
+        box.removeAllViews();
+        try {
+            org.json.JSONArray a = new org.json.JSONArray(prefs.getString("speed_hist", "[]"));
+            if (a.length() == 0) {
+                box.addView(Ui.text(this, "Nenhuma medição ainda.", 14, Ui.ONV, 400));
+                return;
+            }
+            java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("dd/MM HH:mm", java.util.Locale.US);
+            for (int i = a.length() - 1; i >= Math.max(0, a.length() - 10); i--) {
+                JSONObject o = a.getJSONObject(i);
+                LinearLayout r = Ui.vbox(this);
+                r.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+                LinearLayout l1 = Ui.hbox(this);
+                l1.addView(Ui.text(this, f.format(new java.util.Date(o.optLong("t"))), 13, Ui.ONV, 450),
+                        new LinearLayout.LayoutParams(0, Ui.WRAP, 1f));
+                l1.addView(Ui.text(this, "↓ " + fmtMbps(o.optDouble("d", -1)) + "  ↑ " + fmtMbps(o.optDouble("u", -1))
+                        + "  · " + o.optLong("p") + " ms", 13.5f, Ui.ON, 650));
+                r.addView(l1);
+                String w = o.optString("w");
+                if (!w.isEmpty()) r.addView(Ui.oneLine(Ui.text(this, w, 12, Ui.OUTLINE, 400)));
+                box.addView(r);
+            }
+        } catch (Exception e) {
+            box.addView(Ui.text(this, "Sem histórico", 14, Ui.ONV, 400));
+        }
+    }
 
     private boolean diagScreen = false;
     private String diagOut = null;
